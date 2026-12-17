@@ -1,0 +1,380 @@
+# Alakazam.jl
+
+> Alakazam.jl is a Julia package for symbolic tensor algebra in field theory, quantum mechanics, and supersymmetry. It manipulates tensor expressions from field theory, including superspace calculations, and is a native Julia alternative to Cadabra and xAct. It features magnitudes faster performance than other packages, especially for simplifying expressions with symmetries.
+
+Features: raising and lowering indices with a metric, simplification of terms with dummy indices and tensor symmetries, replacement patterns, covariant, differential and variational calculus, LaTeX input and output, bosonic and fermionic grading, gamma-matrix identities, Lie algebras, and superspace calculations (covariant derivatives with multiple indices, superspace integration).
+
+Install with `using Pkg; Pkg.add("Alakazam")`. License: GPL-3.0.
+
+## Basic Usage
+
+- See [Demo](https://gitlab.com/B0bGary/alakazam.jl/-/blob/main/demo.jl?ref_type=heads) for a basic script illustrating key features and syntax.
+
+## Ways to write an expression
+
+Every style below gives the same objects, so they can be mixed freely in one expression. All of them start from an index set, its indices and, for fields, a coordinate:
+
+```julia
+using Alakazam
+st = IndexSet("spacetime", 4)      # name and dimension; it has a symmetric metric by default
+@indices μ:τ ∈ st                  # binds every letter from μ to τ as a variable, π included
+x = Coordinate("x", st)
+```
+
+| Style | Looks like | Use it for |
+|---|---|---|
+| Native constructors | `Tensor("T", μ => upper, ν => lower, x)` | scripts, functions and generated code; the only style that reaches every option |
+| Tensor strings | `T"T^μ_ν{x}"` | typing one tensor quickly |
+| LaTeX | `LT"F_{\mu\nu} F^{\mu\nu}"` | pasting whole expressions from a paper |
+| Cadabra | `cdb"F_{m n} F^{m n}"` | porting Cadabra notebooks |
+| Pattern strings | `"A_{?x} B^{?x}"` | the rules of `replace_pattern`: see Pattern matching |
+
+### Native constructors
+
+```julia
+A(i, level=lower) = Tensor("A", i => level, x)          # a function of its indices is the usual way to name a field
+S = SymmetricTensor("S", [μ => upper, ν => upper])
+F = AntisymmetricTensor("F", [μ => lower, ν => lower], x)
+R = Tensor("R", μ => lower, ν => lower, ρ => lower, σ => lower,
+           YoungTableau([2, 2], [1, 3, 2, 4]))          # rows symmetric, columns antisymmetric: Riemann's symmetries
+g = Metric(μ => lower, ν => lower)
+δ = KroneckerDelta(μ => upper, ν => lower)
+∂(i) = PD("∂", x, i => lower)                           # an operator is called on what it acts on
+@syms m
+E = 1//2 * S * g + m * A(ρ) * A(ρ, upper)               # * + - and exact rational or symbolic coefficients
+dA = ∂(μ)(A(ν)) - ∂(ν)(A(μ))
+```
+
+Use exact coefficients (`1//2`, not `0.5`). `IndexSet("s", 3, nothing)` is a set with no metric.
+
+### Fermions: the statistics come from the index set
+
+Whether objects commute or anticommute is read from their indices. Declare a spinor's index set `fermionic`, and write its fields as ordinary tensors: one with an odd number of fermionic indices is odd, any other is even.
+
+```julia
+spinor = IndexSet("spinor", 2, EpsilonTensor, fermionic)     # two components, raised and lowered by ϵ
+@indices α:γ ∈ spinor
+χ(i) = Tensor("χ", i => lower, x)
+λ(i) = Tensor("λ", i => lower, x)
+simplify(χ(α) * λ(β) + λ(β) * χ(α))                          # 0: they anticommute
+grading(Tensor("G", α => lower, β => lower))                 # 0: two spinor indices, so it commutes
+```
+
+Symplectic spinors use `IndexSet("spinor5", 4, SymplecticForm, fermionic)`.
+
+Do not write an ordinary fermion as `Fermion(...)`. `Fermion` and `Boson` are tensors that override the grading their indices give, for cases such as ghosts: `Fermion("c", x)` is an anticommuting scalar.
+
+`Spinor("ψ", x)` is a spinor written without its index, for expressions such as `ψ̄ γ^μ ψ`. It is odd and behaves as a matrix: it keeps its place among gamma matrices, and `ψ'` is its conjugate.
+
+```julia
+ψ = Spinor("ψ", x)
+ψ' * Gamma(μ => upper) * ψ
+```
+
+### Tensor strings: `T"..."` and `@Tensor`
+
+```julia
+T"T_μν^τ{x}"                # one character is one index; {x} lists the coordinates
+T"F_[μν]" + T"S_(μν)"       # [ ] antisymmetric slots, ( ) symmetric ones
+M1, N1 = Index(["M1", "N1"], st)
+T"G_M1,N1"                  # commas separate names longer than one character
+@Tensor T_μν^τ              # the same without quotes; also assigns the tensor to a variable named T
+```
+
+A string holds one tensor: write `T"A_μ" * T"B^μ"`, not `T"A_μ B^μ"`. Each index must already be a variable: a name that is not becomes a plain label, with no error. The suffixes `dot`, `bar`, `hat` and `tilde` decorate a name (`T"ψbar_αdot"`, with `@indices αdot:γdot ∈ set`).
+
+### LaTeX: `LT"..."`, `parse_latex`, `to_latex`
+
+```julia
+LT"F_{[\mu\nu]} F^{[\mu\nu]} - \frac{1}{2} A_\mu A^\mu"      # sums and products; [ ] and ( ) give symmetries
+parse_latex(raw"A_{\mu} B^{\mu}")                           # the same for a string known only at run time
+to_latex(E)
+```
+
+`LT"..."` uses the index variables in scope; `parse_latex` only knows the registered names. A name already declared is read as declared, so its symmetry and coordinates need not be marked: `LT"F_{\mu\nu}"` is `F(x)`, antisymmetric. Coordinates you do write are used instead. A derivative acts on what is in the brackets after it, `\partial_\mu\left(A_\nu B\right)`, or without brackets on the next factor alone: `\partial_\mu A_\nu B` is `∂_μ(A_ν) B`. Letters are Julia's: `\phi` is `ϕ` and `\varphi` is `φ`, so declare the field with the one the markup uses, or it is read as a new constant. A symbol standing in front, as the `m` of `m A_\mu`, is read as a tensor without indices, so multiply symbolic coefficients in from outside.
+
+### Cadabra: `cdb"..."`, `@cadabra`, `parse_cadabra`
+
+```julia
+declare_cadabra(raw"""
+    {m,n,p,q}::Indices(vector, position=free).
+    {m,n,p,q}::Integer(0..3).
+    \eta_{m n}::Metric.
+    H_{m n}::AntiSymmetric.
+    \partial{#}::PartialDerivative.
+    B_{m}::Depends(\partial).
+""")
+ex = cdb"H_{m n} H^{m n}"                                   # the text as Cadabra writes it
+ex = @cadabra "H_{m n} H^{m n}"                             # a macro on a string: needs raw"..." if there is a backslash
+ex = parse_cadabra(raw"H_{m n} H^{m n}")                    # for a string known only at run time
+ex = substitute_cadabra(ex, raw"H_{m n} -> \partial_{m}{B_{n}} - \partial_{n}{B_{m}}")
+simplify(ex)
+```
+
+The reader takes expressions, declarations and rule lists, not Cadabra's algorithms: call Alakazam's functions on the result. The nearest equivalents are `canonicalise`, `rename_dummies` and `collect_terms` → `simplify`; `meld` → `hard_simplify(E; multiterm=true)`; `substitute` → `substitute_cadabra` or `replace_pattern`; `product_rule` → `product_rule`, or `derive` to apply the derivatives as well; `take_match` → `keep`; `split_index` → `split_index`.
+
+### Macros that declare something
+
+| Macro | Declares | Example |
+|---|---|---|
+| `@indices` | a range of indices and their variables | `@indices μ:τ ∈ st` |
+| `@syms` | symbolic coefficients | `@syms m g` |
+| `@commutator`, `@anticommutator` | a relation `simplify` then uses | `@commutator [X, P] = im * Metric(μ => upper, ν => upper)` |
+| `@Lie` | nothing: writes an unevaluated bracket, for `expand_commutators` | `@Lie [X, P]`, `@Lie {Q, Q}` |
+| `@action` | the result of a derivative on a field | `@action ∇(μ)(φ) = J(μ)` |
+| `@covariant` | what a covariant derivative stands for | `@covariant D(μ) = ∂(μ) + im * A(μ)` |
+| `@mrule` | a product or trace rule for matrices; `:dim` on the right is the dimension | `@mrule Q(μ) * Q(ν) = Metric(μ => upper, ν => upper)` |
+| `@matrix` | a new matrix type | `@matrix MyMatrix` |
+| `@conjugates` | index sets conjugate to each other | `@conjugates spinor spinordot` |
+| `@compatible` | derivatives that annihilate a metric | `@compatible Derivative Metric` |
+
+```julia
+φ = Tensor("φ", x)
+J(i) = Tensor("J", i => lower, x)
+∇(i) = Derivative("∇", x, i => lower)
+D(i) = Derivative("D", x, i => lower)
+@action ∇(μ)(φ) = J(μ)                      # declared once, used for every index
+simplify(apply_derivative(∇(ν)(φ * φ)))     # 2 J_ν φ
+@covariant D(μ) = ∂(μ) + im * A(μ)
+derive(D(ν)(φ))                             # ∂_ν φ + i A_ν φ
+```
+
+Declarations are global to the session and apply to everything after them. `clear_global!()` resets them.
+
+## Pattern matching
+
+`replace_pattern(E, pattern, replacement)` replaces every match in every term of `E`, inside derivatives too, and returns a new expression. The pattern and the replacement can each be a pattern string, a `T"..."` or `LT"..."` string, or native tensors, products and sums. The replacement can also be a number or a symbol.
+
+### Wildcards
+
+| Written | Matches | In the replacement, gives |
+|---|---|---|
+| `?x` as an index | any index, the same one wherever `?x` is repeated | that index |
+| `??μ` as an index | any index of the set `μ` belongs to | that index, as a plain `μ` also does |
+| `μ` as an index | only `μ` | `μ` |
+| `?A` as a name | a tensor of any name | only the name: coordinates and symmetries are those you write |
+| `??A` as a name | write `?A` in the pattern | the matched tensor itself, with its coordinates, symmetry and type |
+| `Tensor("??A")` inside an operator | any operand: a field, a product or a sum | that operand |
+
+`DummyPatternIndex("w", st)` is the native form of `?w`, limited to the indices of `st`. The two can be mixed, matched by name: `?w` in the pattern string and `w` in a native replacement.
+
+### Writing a pattern string
+
+- A tensor name is one character, and a wildcard is `?` and one character; `bar`, `dot`, `hat` and `tilde` may follow. A longer name in a string matches nothing: use a native pattern, `Tensor("Psi", w => lower)`.
+- Braces hold the indices of one level: `"R_{?a?b?c?d}"`, `"T^{?x}_{?y}"`. Slots are matched in order, first to first.
+- Factors are written side by side: `"A_{?x} B^{?x}"`.
+- In `T"..."` the same pattern has no braces, `T"A_?x" * T"B^?x"`, and can carry labels, as `T"k_1^?x"`.
+
+### What matches
+
+- The order of the factors does not matter, and others may stand between them. Signs from anticommuting fields and terms from declared commutators are included.
+- A contracted pair matches either way up. A free wildcard prefers the level written, and otherwise moves the index with the metric.
+- Slots declared symmetric or antisymmetric match in any order, with the sign.
+- A pattern without coordinates or labels matches a tensor with any; one that names them must agree. `T"k^?x"` matches `k_1` and `k_2`, `T"k_1^?x"` only `k_1`.
+- A sum as the pattern replaces the terms that hold all of it: `T"A_?x" + T"B_?x"` in `2 A_μ C + 2 B_μ C`.
+- Matching repeats until nothing is left. `replace_pattern(E, pattern, replacement, false)` does it once in each term.
+- The replacement's dummy indices are renamed where they clash. Its free indices are not: one that does not come from the pattern can contract with the rest of the term.
+- No match is not an error: `E` comes back unchanged. `contains(E, pattern)` tells whether there is one, and `keep(E, pattern)` gives the terms that have one.
+
+```julia
+w, v = DummyPatternIndex(["w", "v"], st)
+replace_pattern(T"A_μ" * T"C_ν" * T"B^μ", "A_{?x} B^{?x}", "Z")                        # Z C_ν
+replace_pattern(T"k_μ" * T"k^μ" * T"A_ν", "k_{?x} k^{?x}", m^2)                        # m² A_ν: an on-shell condition
+replace_pattern(F, "F_{?w?v}", ∂(w)(A(v)) - ∂(v)(A(w)))                                # ∂_μ A_ν - ∂_ν A_μ, for every F
+replace_pattern(∂(μ)(A(ν)), Tensor("A", w => lower), Tensor("V", w => lower, x))       # ∂_μ V_ν
+replace_pattern(∂(μ)(A(ν)), ∂(w)(Tensor("??A")), im * Tensor("k", w => lower) * Tensor("??A"))   # i k_μ A_ν: to momentum space
+replace_pattern(T"k_1^μ" + T"k_2^μ", T"k_1^?x", "p^{?x}")                              # p^μ + k_2^μ
+replace_pattern(2 * T"A_μ" * T"C" + 2 * T"B_μ" * T"C", T"A_?x" + T"B_?x", "Z_{?x}")    # 2 C Z_μ
+keep(T"A_μ" * T"B^μ" + T"C", "A_{?x}")                                                 # A_μ B^μ
+(X, value) = solve_linear(2 * T"A_μ" - T"B_μ", T"A_μ")                                 # a rule from an equation:
+replace_pattern(T"A_ν" * T"C^ν", "A_{??μ}", value)                                     # ½ B_ν C^ν
+substitute(m * T"A_μ", m => 2)                                                         # symbols in coefficients
+```
+
+## Which simplification to use
+
+Start with `simplify`, and move down only when terms are left that should have merged or vanished. Each step costs more than the one before.
+
+| To do this | Call |
+|---|---|
+| Everyday use: merge terms equal up to dummy names, order and slot symmetries, contract metrics and deltas, use declared commutators, contract gamma matrices | `simplify(E)` |
+| Merge terms whose symmetries only act together, as with several copies of one tensor, or a symmetric tensor against an antisymmetric one | `hard_simplify(E)` |
+| Use identities over several terms, such as the first Bianchi identity | `hard_simplify(E; multiterm=true)` |
+| Remove terms that vanish by exchanging copies, such as `w^μ w^ν Ψ_{μα} Ψ_{νβ} S^{αβ}` for `α`, `β` fermionic and `S` symmetric | `drop_zeros(E)`, or `hard_simplify(E; findzeros=true)` |
+| Use identities of the dimension (Schouten's) | `hard_simplify(E; dimensional=true)`, for short expressions |
+| Reach one form whatever way it was written: Fierz, Schouten, Bianchi, and orders of derivatives (gammas with many spinor slots: complete in 3 and 5 dimensions) | `invariant_form(E)`, or `hard_simplify(E; invariants=true)` |
+
+Other tasks have their own function. Call it first, then `simplify`:
+
+| To do this | Call |
+|---|---|
+| Apply derivatives: covariant expansions, the product rule, declared actions | `derive(E)`, which simplifies too; `apply_derivative(E)` does not |
+| Traces of gamma or Pauli matrices | `eliminate_trace(E)` |
+| Gamma matrices with explicit spinor indices, `Γ^a_{αβ}` | `reduce_clifford(E)`; `simplify` does not multiply these |
+| A Fierz rearrangement on a chosen pair of spinor indices | `fierz_expand(E, α, β)` |
+| Integrate by parts, dropping total derivatives | `drop_total_derivatives(E)` |
+| Equations of motion | `EL(L, field, derivative)` or `functional_derivative(L, field)` |
+| Symmetrise over free indices | `symmetrise(E, μ, ν)`, `antisymmetrise(E, μ, ν)` |
+| Trace-free tensors | `traceless!(W)` once, before simplifying |
+| Only merge like terms, as cheaply as possible | `collect_terms(E)` |
+
+- To test that two expressions are equal, use `A ≅ B`. It simplifies their difference, with derivatives applied and the multi-term identities. `==` compares them as written: even two simplified results can differ in which index of a contracted pair is up.
+- `≅` does not evaluate traces or use identities of the dimension. For those, use `isZeroTens(simplify(eliminate_trace(A - B)))` or `isZeroTens(hard_simplify(A - B; dimensional=true))`.
+- A nonzero result does not prove two expressions differ: an identity may need a later step of the table.
+- Simplify between the steps of a long calculation, not only at the end: products of unsimplified sums grow quickly.
+- `derive` expands covariant derivatives, so each needs its `@covariant`; with `@action` rules alone use `simplify(apply_derivative(E))`.
+
+```julia
+W = AntisymmetricTensor("W", [μ => lower, ν => lower])
+simplify(S * W)                                         # S^{μν} W_{μν}: left as it is
+hard_simplify(S * W)                                    # 0
+Rm(i, j, k, l) = Tensor("R", i => lower, j => lower, k => lower, l => lower, YoungTableau([2, 2], [1, 3, 2, 4]))
+bianchi = Rm(μ, ν, σ, τ) + Rm(μ, σ, τ, ν) + Rm(μ, τ, ν, σ)
+hard_simplify(bianchi)                                  # three terms
+hard_simplify(bianchi; multiterm=true)                  # 0
+simplify(Gamma(μ => upper) * Gamma(ν => upper) * Gamma(μ => lower))                  # -2γ^ν
+simplify(eliminate_trace(Trace(Gamma(μ => lower) * Gamma(ν => lower))))              # 4η_{μν}
+derive(∂(μ)(A(ν)) * A(ν, upper))                        # A_ν ∂_μ A^ν
+```
+
+Gamma matrices with spinor indices, here in five dimensions:
+
+```julia
+V5 = IndexSet("vector5", 5); S5 = IndexSet("spinor5", 4, SymplecticForm, fermionic)
+a, b = Index(["a", "b"], V5); i, j, k, l = Index(["i", "j", "k", "l"], S5)
+Γ(v, p, q, level=lower) = Gamma("Γ", v, p => level, q => level)
+reduce_clifford(Γ(a => upper, i, j) * Γ(b => upper, i, j, upper))            # 4η^{ab}
+fierz_expand(Γ(a => upper, i, j) * Γ(a => lower, k, l), i, k)                # rearranged onto the pairs (i, k) and (j, l)
+```
+
+## Conventions
+
+- The signature counts minus signs, then plus signs. A symmetric metric is `(1, dimension - 1)` by default, mostly plus; for a Euclidean one write `IndexSet("flat", 3, (0, 3))`.
+- `η` raises and lowers symmetrically. An antisymmetric metric does it by `ψ^α = ϵ^{αβ} ψ_β` and `ψ_α = ϵ_{αβ} ψ^β`, so `ψ^α χ_α = -ψ_α χ^α`. For another choice, define a subtype of `AntisymMetricSuperType` and its `Alakazam.antisym_contraction`.
+- `ϵ^{μνρσ} ϵ_{μνρσ}` carries the sign of the metric: -24 in signature (1, 3).
+- `γ^μ γ^ν + γ^ν γ^μ = 2η^{μν}`. `reduce_clifford`, `fierz_expand` and `invariant_form` take `sign=-1` for the other sign.
+- `[μν]` and `(μν)` in a string declare a tensor's symmetry; they do not add terms or factors. `symmetrise` and `antisymmetrise` do, and divide by n!.
+- Forms: `(𝖽A)_{μν} = ∂_μ A_ν - ∂_ν A_μ`, and `⋆` contracts the last slots of `ϵ` with a factor 1/p!.
+- Fields are real unless given `ℂ` or `iℝ`, as in `Tensor("c", x, ℂ)`. `E'` is the complex conjugate, and reverses products.
+
+## Reading the output
+
+- `T^{μ∘ρ}_{∘ν∘}` is `T^μ_ν^ρ`: slots keep their order, and `∘` marks one whose index is on the other level.
+- `∂_{μ}⟦A_{ν}B⟧`: `⟦ ⟧` holds what an operator acts on.
+- Symmetries and coordinates are not printed. `tableaux(T)` gives the first, and `show_function_of(true)` prints the second.
+- `?w` is a wildcard. An index with no partner on the other level is free: `free_indices(E)` lists them.
+- `summands(E)` gives the (coefficient, term) pairs of a sum, `terms(term)` the factors of one, and `to_latex(E)` LaTeX.
+
+## Errors and their fixes
+
+| Error or symptom | Cause | Fix |
+|---|---|---|
+| `FreeIndexMismatch` | terms of a sum have different free indices, or the same one at different levels | correct the term, or move its free indices with `raise_all` or `lower_all` |
+| `OverusedIndices` | a product reuses a dummy index | `A * rename_dummies_excluded(B, A)`; powers such as `E^2` do it themselves |
+| `SameLevelDummyError` | a repeated index is up twice or down twice | raise one of the two |
+| `InvalidReplacementPattern` | a wildcard appears only in the replacement | bind it in the pattern |
+| `InvalidDerivativeBasis` | `@action` was given a product or a sum | declare it on single tensors; the product rule does the rest |
+| `InvalidEpsilonIndices` | an `ϵ` needs one index per dimension, all at one level | complete them, or use `AntisymmetricTensor` |
+| `KeyError: No expansion registered` | `derive` met a covariant derivative without its `@covariant` | declare it, or use `simplify(apply_derivative(E))` |
+| `ParseError: invalid escape sequence` | a backslash in an ordinary string | `raw"..."`, or the prefix forms `LT"..."` and `cdb"..."` |
+| A derivative is 0 | the field was made without its coordinate | `Tensor("A", μ => lower, x)` |
+| An index does not contract | its name was not a variable, so it was read as a label | declare it with `@indices` or `Index` before the string |
+
+## Other useful functions
+
+| Function | Use |
+|---|---|
+| `solve_linear(E, X)` | solves `E = 0` for a tensor or derivative `X`, giving `(X, value)` |
+| `commute(E)`, `commute_right(E, "P")` | reorder operators by relations declared with `add_commutator!`, curvature terms included |
+| `metric_function!(st, x)` | makes the metric of `st` depend on `x`, for curved space |
+| `RiemannTensor`, `AntisymmetricTensor`, `SymmetricTensor` | tensors with their symmetries built in |
+| `⋆`, `∧`, `⨼`, `𝖽` | Hodge star, wedge, interior product, exterior derivative |
+| `SUAlgebra(2)`, `SOAlgebra`, `SpAlgebra`, `Spin` | given to `IndexSet`, fix its metric, grading and conjugation |
+| `Superspace`, `generate_superfield`, `project_to_component`, `integrate` | superfields, their components, and superspace integrals |
+| `registered("A")` | the objects declared under a name |
+
+## Saving and exporting results
+
+```julia
+save(E, "result", true)        # writes result.json, with the declarations it needs
+E = load("result")             # in this session or a new one
+write("result.tex", to_latex(E))
+```
+
+- Keep the `true`: it stores the index sets, coordinates, named tensors with their symmetries, commutators, covariant expansions and actions. A file saved without it loads only where the index sets are already declared.
+- Loading also brings back the index variables, such as `μ`. Inside a module, use `@load "result"`.
+- Not stored: `@mrule` rules, and the variables of `@syms`. Run those lines again; `@syms m` then names the same `m` as in the file.
+- Several results fit in one file: `save((; action, eom), "results", true)`. A vector, a tuple, or a `Dict` with strings, symbols or integers as keys work too.
+- `save_header("session")` and `load_header("session")` keep the declarations alone. `to_JSON(E)` and `from_JSON(text)` work on strings.
+- The files are readable JSON with exact coefficients. Load only files you trust, as loading can run code they contain.
+- In a long calculation, save after each expensive step.
+
+## Recommended
+
+Our speed is limited by Julia's loading time overhead. On long runs this is negligible, but on small scripts the majority of the runtime is spent on it. This can be mitigated by creating a system image, and is recommended. In the environment your scripts run in:
+
+```julia
+using Pkg; Pkg.add(["Alakazam", "PackageCompiler"])
+using Alakazam, PackageCompiler
+Alakazam.build_sysimage()
+```
+
+will build the image, once, in 15 to 30 minutes and about 750 MB. Scripts can then be run using
+
+```sh
+alakazam script.jl
+```
+
+The launcher will let you know if there is an update and the image is stale; it then runs the script without the image until `Alakazam.build_sysimage()` is called again.
+
+Alongside building it:
+
+- Put the launcher on your PATH: it is written to `~/.julia/bin`, and the build prints the folder if it is not there yet.
+- On Linux and macOS, have a C compiler installed (gcc or clang). On Windows PackageCompiler brings its own.
+- Add every package your scripts use before building. If they say `using Symbolics`, `Pkg.add("Symbolics")` first, and it goes into the image as well. Adding or updating a package afterwards makes the image stale.
+- Bake in your own calculations: `Alakazam.build_sysimage(scripts=["my_script.jl"])` runs them during the build, so that what they compile is in the image too. Without this, the image saves the loading time but not the compiling of code it has not seen.
+- Use threads for long calculations: `alakazam -t 4 script.jl`. Short expressions gain nothing from them.
+
+Without an image, keep one Julia session open and `include("script.jl")` again after each edit: loading and compiling are then paid once.
+
+## Worked examples
+
+- [demo.jl](https://gitlab.com/B0bGary/alakazam.jl/-/raw/main/demo.jl): a short tour, one section for each area, with its output printed
+- [demo/compton_spinor.jl](https://gitlab.com/B0bGary/alakazam.jl/-/raw/main/demo/compton_spinor.jl): Compton scattering from the amplitude to the Klein-Nishina formula, by traces and on-shell replacements
+- [demo/ttbar2DN02.jl](https://gitlab.com/B0bGary/alakazam.jl/-/raw/main/demo/ttbar2DN02.jl): superfield constraints in 2D N=(0,2) superspace, solved component by component and integrated
+
+They also use Symbolics: run them from a clone of the repository, `julia --project=. demo.jl`, or add Symbolics to your environment.
+
+## Paper and Documentation
+
+- [Alakazam: Symbolic Tensor Algebra for Field Theory in Julia (arXiv:2608.20452)](https://arxiv.org/abs/2608.20452)
+- [Decomposing Grassmann Monomials for Superfield Expansions (arXiv:2608.20455)](https://arxiv.org/abs/2608.20455)
+
+## Citing
+
+If Alakazam is part of your work, cite the first paper, and the second as well if you use `generate_superfield`:
+
+```bibtex
+@article{Woods:2026kcv,
+    author = "Woods, Jesse",
+    title = "{Alakazam: Symbolic Tensor Algebra for Field Theory in Julia}",
+    eprint = "2608.20452",
+    archivePrefix = "arXiv",
+    primaryClass = "hep-th",
+    month = "8",
+    year = "2026"
+}
+@article{Woods:2026nic,
+    author = "Woods, Jesse",
+    title = "{Decomposing Grassmann Monomials for Superfield Expansions}",
+    eprint = "2608.20455",
+    archivePrefix = "arXiv",
+    primaryClass = "hep-th",
+    month = "8",
+    year = "2026"
+}
+```
+
+## Source
+
+- [GitLab repository](https://gitlab.com/B0bGary/alakazam.jl)

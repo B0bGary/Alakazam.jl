@@ -31,9 +31,6 @@ _isReal(F::Type{<:NumberSet}) = _isReal(F())
 _isImaginary(F::Type{<:NumberSet}) = _isImaginary(F())
 _isComplex(F::Type{<:NumberSet}) = _isComplex(F())
 
-"""True when conjugation is the identity on this leaf, so it need not descend further."""
-conj_is_identity(T::TensorSuperType) = _isReal(numberfield(T))
-
 #################################################
 # barred names
 #################################################
@@ -107,6 +104,13 @@ mutable struct Dagger <: DaggerSuperType
     data::OperatorData
     Dagger(operand::Tensorial) = new(OperatorData("✝", operand))
     Dagger() = new(OperatorData("✝", zero()))
+    Dagger(d::OperatorData) = new(d)      # for copying, and rebuilding with a new operand
+end
+
+# the dagger is antilinear, (cX)† = c̄X†
+function factor_coef(D::DaggerSuperType)
+    (c, O) = invoke(factor_coef, Tuple{OperatorSuperType}, D)
+    return (conj(c), O)
 end
 
 """
@@ -184,6 +188,34 @@ function _dagger(T::TensorSuperType)
         "declare the tensor over ℝ, iℝ or ℂ, or add a rule for this field"))
 end
 
+"""
+`(O X)† = O†(X†)`; throws for an operator not over ℝ, or Grassmann-odd.
+"""
+function _dagger(O::OperatorSuperType)
+    op_grading(O) == 0 || throw(ArgumentError("the conjugate of the Grassmann-odd operator $(name(O)) depends " *
+        "on a sign convention Alakazam does not fix; conjugate the expression it acts on instead"))
+    f = numberfield(op_data(O))
+    _isReal(f) || throw(ArgumentError("conjugation of the operator $(name(O)) over $f is not defined"))
+    nO = _with_operand(O, TensorExpression(_dagger(operand(O))))
+    (inds, sgn) = _conj_slots(op_indices(O), false)
+    isempty(inds) || set_op_indices!(nO, inds)
+    update_indices!(nO)
+    return sgn == 1 ? nO : sgn * nO
+end
+
+"""
+`f(X)* = f(X*)` (away from branch cuts).
+"""
+_dagger(F::DifferentiableFunctionSuperType) =
+    F.p === nothing ? Fn(F.f, _dagger(operand(F))) : Fn(F.f, _dagger(operand(F)), conj(F.p))
+
+_dagger(V::VariationalSuperType) = throw(ArgumentError("conjugate the Lagrangian and vary it by the " *
+    "conjugate field, rather than conjugating the variation: the field varied by must change too"))
+_dagger(L::LieBracketSuperType) = throw(ArgumentError("conjugation of a Lie bracket is not defined"))
+# the conjugate of a generator depends on its representation
+_dagger(G::GeneratorDerivSuperType) = throw(ArgumentError("the conjugate of the generator $(name(G)) depends on " *
+    "its representation, which Alakazam does not fix; write it as the derivative it stands for"))
+
 #################################################
 # special rules for the invariant forms: epsilon, Kronecker, metric
 #################################################
@@ -204,7 +236,7 @@ epsilon therefore picks up one sign per index, i.e. `(-1)^2 = +1` from the pair.
 two indices flip together, which is the single lowering of the pair, giving the stated `-1`. It is
 written explicitly for that reason.
 """
-function _dagger(T::EpsilonTensorSuperType)
+function _dagger(T::AntisymMetricSuperType)
     inds = indices(T)
     isempty(inds) && return T
     S = inds[1][1].index_set
@@ -229,13 +261,7 @@ The name is carried across unchanged.
 """
 function _dagger(T::Union{BraSuperType,KetSuperType})
     # indices are conjugated exactly as for any other tensor (for now), then the type flips
-    sgn = 1
-    inds = IndexPair[]
-    for (idx, pos) in indices(T)
-        (ni, np, s) = _conj_slot(idx, pos, false)
-        sgn *= s
-        push!(inds, ni => np)
-    end
+    (inds, sgn) = _conj_slots(indices(T), false)
     flipped = T isa BraSuperType ? Ket(data(T), inds) : Bra(data(T), inds)
     return sgn == 1 ? flipped : sgn * flipped
 end
@@ -306,13 +332,14 @@ end
 
 _flip(p::IndexPosition) = IndexPosition(!p.position)
 
-"""Map one index onto its conjugate set, leaving the name alone. `nothing` or self-conjugate index
-sets return the index unchanged, since there is no partner set to move to."""
+"""Map one index onto its conjugate set with `_conj_partner`, as for any other factor, so an ϵ, δ or
+metric keeps its contractions. `nothing` or self-conjugate index sets return the index unchanged,
+since there is no partner set to move to."""
 function _conj_index(i)
     S = i.index_set
     c = S.conjugate
     (c === nothing || c === S || c.name == S.name) && return i
-    return Index(i.name, c)
+    return _conj_partner(i)
 end
 
 
@@ -373,6 +400,18 @@ function _conj_partner(idx)
     return Index(m === nothing ? base : string(m) * base, T)
 end
 
+"""Conjugates each slot of `inds` with `_conj_slot`, returning the new slots and their total sign."""
+function _conj_slots(inds, barred::Bool)
+    sgn = 1
+    out = IndexPair[]
+    for (idx, pos) in inds
+        (ni, np, s) = _conj_slot(idx, pos, barred)
+        sgn *= s
+        push!(out, ni => np)
+    end
+    return (out, sgn)
+end
+
 """
 Conjugate one index slot: the new index, its new position, and the sign it contributes.
 
@@ -407,16 +446,8 @@ Reproduces the 4D 𝒩=2 reality conditions exactly:
     (θ̄_{α̇i})*    = -θ^i_α        barred, displaced         -> -
 """
 function _conj_leaf(T::TensorSuperType, bar::Bool)
-    barred = isbarred(name(T))
-    sgn = 1
-    moved = false
-    inds = IndexPair[]
-    for (idx, pos) in indices(T)
-        (ni, np, s) = _conj_slot(idx, pos, barred)
-        sgn *= s
-        (ni === idx && np == pos) || (moved = true)
-        push!(inds, ni => np)
-    end
+    (inds, sgn) = _conj_slots(indices(T), isbarred(name(T)))
+    moved = any(k -> !(inds[k][1] === indices(T)[k][1] && inds[k][2] == indices(T)[k][2]), eachindex(inds))
     # nothing to rebuild: no slot moved, no sign, and the name stays put
     (!bar && !moved && sgn == 1) && return T
     nT = copy(T)
@@ -443,6 +474,7 @@ No Koszul signs arise from the reversal itself: the reversed product is built in
 """
 function apply_antimorphism(op, tt::TensorTerm)
     ts = terms(tt)
+    isempty(ts) && return 1                 # a constant, its value is in the coefficient
     length(ts) == 1 && return op(ts[1])
     out = op(ts[end])
     for k in (length(ts) - 1):-1:1
@@ -452,11 +484,11 @@ function apply_antimorphism(op, tt::TensorTerm)
 end
 
 function apply_antimorphism(op, e::TensorExpression, scal = conj)
-    acc = zero()
+    acc = CoeffPair[]
     for (c, t) in summands(e)
-        acc = acc + scal(c) * op(t)
+        append!(acc, summands(TensorExpression(scal(c) * op(t))))
     end
-    return acc
+    return TensorExpression(acc)
 end
 
 """
@@ -482,7 +514,7 @@ function apply_involution(op, inv::InvolutionSuperType)
     return op(inner)
 end
 
-function Base.show(io::IO, T::DaggerSuperType)
+function Base.show(@nospecialize(io::IO), T::DaggerSuperType)
     print(io, "(")#maybe or i keep the [[ brackets
     print(io, operand(T))
     print(io, ")^")

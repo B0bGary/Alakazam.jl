@@ -3,16 +3,16 @@ mutable struct LieGenerator <: GeneratorDerivSuperType
     coord::Vector{Coordinate}   # with respect to; shared between copies, never mutated in place
 
     LieGenerator(name::String, operand::Tensorial, coord::Coordinate, args...) =
-        new(OperatorData(name, operand, args...), Coordinate[coord])
+        _register!(new(OperatorData(name, operand, args...), Coordinate[coord]))
 
     LieGenerator(name::String, operand::Tensorial, coord::Vector{Coordinate}, args...) =
-        new(OperatorData(name, operand, args...), _uniq(coord))
+        _register!(new(OperatorData(name, operand, args...), _uniq(coord)))
 
     LieGenerator(name::String, coord::Coordinate, args...) =
-        new(OperatorData(name, zero(), args...), Coordinate[coord])
+        _register!(new(OperatorData(name, zero(), args...), Coordinate[coord]))
 
     LieGenerator(name::String, coord::Vector{Coordinate}, args...) =
-        new(OperatorData(name, zero(), args...), _uniq(coord))
+        _register!(new(OperatorData(name, zero(), args...), _uniq(coord)))
 
     LieGenerator(d::OperatorData, coord::Vector{Coordinate}) = new(d, coord)
 end

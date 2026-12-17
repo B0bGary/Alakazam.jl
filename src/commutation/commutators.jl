@@ -32,6 +32,8 @@ function _ckey_sig(inds)
         S = idx.index_set
         kind = _is_spinor_set(S) ? "s" : (_is_spacetime_set(S) ? "v" : "i")
         tags[k] = kind * _accent_of(idx.name)
+        # lightcone indices are fixed components, keyed by name, level and slot
+        isLightcone(idx) && (tags[k] = string(tags[k], "=", k, idx.name, inds[k][2] == upper ? "^" : "_"))
     end
     sort!(tags)
     return join(tags, ",")
@@ -50,10 +52,10 @@ end
 _ckey(A)::CommutatorKey = (name(A), nameof(typeof(A)), _ckey_sig(indices(A)))
 
 """
-Operators key on their OWN indices, not on `indices`.
+Operators key on their own indices and `_identified_name` (coordinates, bracket kind).
 """
 _ckey(A::OperatorSuperType)::CommutatorKey =
-    (name(A), nameof(typeof(A)), _ckey_sig(op_indices(A)))
+    (_identified_name(A), nameof(typeof(A)), _ckey_sig(op_indices(A)))
 
 const commutators = Dict{Tuple{CommutatorKey,CommutatorKey},Commutator}()
 
@@ -92,14 +94,14 @@ end
 """
 Non-commuting tensor must be defined as matrixes for detection purposes.
 """
-function add_commutator!(grading::Integer, A::MatrixSuperType, B::MatrixSuperType, C::TensorExpression)
+function add_commutator!(grading::Integer, A::MatrixSuperType, B::MatrixSuperType, C::Union{Tensorial,SymorNum})
+    C = TensorExpression(C)                 # C may also be a tensor, a term or a number
     if free_indices(A * B) != free_indices(C) && !isZeroTens(C)
         throw(InvalidCommutatorDefinition(A, B, C))
     end
     commutators[minmax(_ckey(A), _ckey(B))] = Commutator(grading, A, B, C)
 end
 
-add_commutator!(grading::Integer, A::MatrixSuperType,B::MatrixSuperType,C::Int64 )=add_commutator!(grading, A,B,TensorExpression(C) )
 add_commutator!(k::Tuple{CommutatorKey,CommutatorKey},va::Commutator)=commutators[k]=va
 function add_commutator!(va::Commutator)
     k=minmax(_ckey(va.A),_ckey(va.B))
@@ -107,34 +109,72 @@ function add_commutator!(va::Commutator)
 end
 
 
-"""Gets the result of (anti)commuting A with B"""
-function get_commutator(A::MatrixSuperType,B::MatrixSuperType)::Tuple{Integer,TensorExpression}
-    key=minmax(_ckey(A),_ckey(B))
-    if haskey(commutators,key)
-        comrel=commutators[key]
-        dictout=Dict{Pair{IndexTypes,IndexPosition}, Pair{IndexTypes,IndexPosition}}()
-        sign=1
-        if _ckey(comrel.A)==_ckey(A)
-            merge!(dictout,get_pattern(comrel.A,A))
-            merge!(dictout,get_pattern(comrel.B,B))
-        else
-            sign*=(-comrel.grading)#fermions: {B,A}={A,B}, bosons [A,B]=-[B,A]
-            merge!(dictout,get_pattern(comrel.A,B))
-            merge!(dictout,get_pattern(comrel.B,A))
-        end
-        
-        out=sign*set_from_pattern(comrel.C,dictout)
-        return (comrel.grading,out)
-        
-    else #no commutation rels defined, trivial swap
-        return (1, zero())
+"""
+Default relations with the index sets they hold on (γ5 in even d, Pauli in d ≤ 3).
+"""
+const _DEFAULT_DOMAINS = IdDict{Commutator,Function}()
+
+"""Gets the relation registered for `A`, `B`, or `nothing`. A default relation is only returned on the index sets it holds on."""
+function _registered_relation(A, B)
+    c = get(commutators, minmax(_ckey(A), _ckey(B)), nothing)
+    c === nothing && return nothing
+    holds = get(_DEFAULT_DOMAINS, c, nothing)
+    holds === nothing && return c
+    for t in (A, B), p in indices(t)
+        _is_spacetime_set(p[1].index_set) && !holds(p[1].index_set) && return nothing
     end
+    return c
+end
+
+"""Gets the result of (anti)commuting A with B. `context` is the other factors in the term."""
+function get_commutator(A::MatrixSuperType,B::MatrixSuperType; context=())::Tuple{Integer,TensorExpression}
+    comrel = _registered_relation(A, B)
+    comrel === nothing && return (1, zero()) #no commutation rels defined, trivial swap
+    return _apply_relation(comrel, A, B, context)
+end
+
+"""
+Apply a relation to `A`, `B`: (grading, C), dummies renamed apart, levels via the metric.
+"""
+function _apply_relation(comrel, A, B, context)
+    C = comrel.C
+    if !isempty(dummies(C))
+        taken = IndexTypes[]
+        foreach(t -> collect_indices!(taken, t), (A, B, context...))
+        C = rename_dummies_excluded(C, taken)
+    end
+    dictout=Dict{Pair{IndexSuperType,IndexPosition}, Pair{IndexSuperType,IndexPosition}}()
+    sign=1
+    if _ckey(comrel.A)==_ckey(A)
+        merge!(dictout,get_pattern(comrel.A,A))
+        merge!(dictout,get_pattern(comrel.B,B))
+    else
+        sign*=(-comrel.grading)#fermions: {B,A}={A,B}, bosons [A,B]=-[B,A]
+        merge!(dictout,get_pattern(comrel.A,B))
+        merge!(dictout,get_pattern(comrel.B,A))
+    end
+    any(kv -> kv[1][2] != kv[2][2], dictout) || return (comrel.grading, sign*set_from_pattern(C,dictout))
+    claimed = IndexTypes[]
+    foreach(t -> collect_indices!(claimed, t), (C, comrel.A, comrel.B, A, B, context...))
+    return (comrel.grading, sign * _relevelled(C, dictout, claimed))
+end
+
+"""
+`C` with the registered indices put at the levels they map to.
+"""
+function _relevelled(C, dictout, claimed)
+    out = zero()
+    for (c, tt) in summands(C)
+        out += c * prod((_keeps_levels(f) ? _relevel(f, IndexPair[get(dictout, p, p) for p in indices(f)], claimed) :
+                         set_indices_deep!(copy(f), dictout)) for f in terms(tt); init=1)
+    end
+    return out
 end
 
 """
 Based on the actual tensor, figure out the index structure result from commutator
 """
-function get_pattern(Asym::MatrixSuperType,Aact::MatrixSuperType)
+function get_pattern(Asym::TensorSuperType,Aact::TensorSuperType)
     dictout=Dict{Pair{IndexSuperType,IndexPosition}, Pair{IndexSuperType,IndexPosition}}()
     for (i,j) in zip(indices(Asym),indices(Aact))
         dictout[i]=j

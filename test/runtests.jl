@@ -6,6 +6,7 @@ if true
         "test_basic.jl",
         "test_indices.jl",
         "test_replacements.jl",
+        "test_replacements_systematic.jl",
         "test_arithmetic_adv.jl",
         "test_derivatives.jl",
         "test_parts.jl",
@@ -15,6 +16,8 @@ if true
         "test_epsdelta.jl",
         "test_identities.jl",
         "test_matrices.jl",
+        "test_clifford.jl",
+        "test_invariant_form.jl",
         "test_lie.jl",
         "test_trace.jl",
         "test_conjugation.jl",
@@ -34,7 +37,17 @@ if true
         "test_latex.jl",
         "test_metric_compatible.jl",
         "test_superspace_su2.jl",
-        "test_compton.jl"
+        "test_compton.jl",
+        "test_functions.jl",
+        "test_functions_properties.jl",
+        "test_workflows.jl",
+        "test_zeros.jl",
+        "test_dimensional.jl",
+        "test_threads.jl",
+        "test_cancellation_families.jl",
+        "test_cadabra.jl",
+        "test_registry.jl",
+        "test_special_functions.jl"          # last, as it loads SpecialFunctions
             ]
     _TESTDIR = mktempdir(cleanup=false)
     _TESTFILE1 = joinpath(_TESTDIR, "test_expression")

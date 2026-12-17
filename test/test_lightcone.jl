@@ -80,4 +80,25 @@
     nest=covar(covar_bar(T))
     @test commute(nest)==-covar_bar(covar(T))+im*∇(T)
 
+    # lightcone indices are components: what holds for + does not for -
+    let lcθp = Tensor("θ", [ℓ⁺ => upper], θ), lcθm = Tensor("θ", [ℓ⁻ => upper], θ)
+        lc∂m = PD("∂", [θ], [ℓ⁻ => lower])
+        @test isZeroTens(simplify(apply_derivative(∂(lcθp)) - 1))
+        @test !isZeroTens(simplify(apply_derivative(∂(lcθm)) - 1))       # ∂_+θ^- is not 1
+        @test !isZeroTens(simplify(apply_derivative(lc∂m(lcθp)) - 1))     # nor is ∂_-θ^+
+        @test !isZeroTens(simplify(apply_derivative(lc∂m(lcθm)) - 1))     # nor ∂_-θ^-, with no action declared
+        # the expansion of D_+ does not apply to D_-
+        @test_throws KeyError expand_derivative(TensorExpression(Derivative("D", [x, θ], [ℓ⁻ => lower])(Tensor("T", x))))
+        # nor does a relation of + components apply to - components
+        lcQ(i) = Alakazam.Matrix("lc_Q", i => lower)
+        @anticommutator {lcQ(ℓ⁺), lcQ(ℓ⁺)} = TensorExpression(Tensor("lc_P", [ℓ⁺ => lower, ℓ⁺ => lower]))
+        @test has_commutation_rel(lcQ(ℓ⁺), lcQ(ℓ⁺))
+        @test !has_commutation_rel(lcQ(ℓ⁻), lcQ(ℓ⁻)) && !has_commutation_rel(lcQ(ℓ⁺), lcQ(ℓ⁻))
+        @test !has_commutation_rel(Alakazam.Matrix("lc_Q", ℓ⁺ => upper), Alakazam.Matrix("lc_Q", ℓ⁺ => upper))
+        Alakazam.remove_commutator!(lcQ(ℓ⁺), lcQ(ℓ⁺))
+        @test_throws KeyError expand_derivative(TensorExpression(Derivative("D", [x, θ], [ℓ⁺ => upper])(Tensor("T", x))))
+        # δ of components is a number, and the next δ is still contracted
+        @test eliminate_kronecker(TensorExpression(KroneckerDelta([ℓ⁺ => upper, ℓ⁺ => lower]) * KroneckerDelta([μ => upper, ν => lower]) *
+                                                   Tensor("lc_Y", [ν => upper]))) == TensorExpression(Tensor("lc_Y", [μ => upper]))
+    end
 end

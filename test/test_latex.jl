@@ -6,7 +6,8 @@
     spb = IndexSet("spinorbar", 2, lower, EpsilonTensor, fermionic)
     sp.conjugate = spb
     spb.conjugate = sp
-    a, b, m, n = Index(["a", "b", "μ", "ν"], st)
+    # c and d bound here too, not read from another test file's set
+    a, b, c, d, m, n = Index(["a", "b", "c", "d", "μ", "ν"], st)
     al    = Index("α", sp)
     aldot = Index(string(Alakazam.COMBINING_DOT) * "α", spb)
     albar = Index(string(Alakazam.COMBINING_MACRON) * "α", spb)
@@ -64,6 +65,13 @@
         @test LT"k_1^\mu" == Tensor("k", "1" => lower, m => upper)
         @test LT"A_{?x}" == T"A_?x"
         @test LT"A_\mu(x)" == Tensor("A", m => lower, x)
+        # to_latex writes the coordinates, so they are read back
+        xθ = Coordinate("θ", [sp])
+        Ψx = Tensor("Ψ", m => lower, x, xθ)
+        @test endswith(strip(to_latex(Ψx)), "(x,\\theta)")
+        @test LT"\Psi_\mu(x,\theta)" == Ψx && parse_latex(to_latex(Ψx)) == Ψx
+        @test function_of(parse_latex(to_latex(Tensor("Φ", x) * Ψx))) == function_of(Tensor("Φ", x) * Ψx)
+        @test !endswith(strip(to_latex(Tensor("A", m => lower))), ")")      # no coordinates, none written
         # a name that is neither in scope nor registered is a label, the rule T"..." follows
         @test labels(LT"A_q") == labels(T"A_q")
     end
@@ -113,18 +121,21 @@
                 @test parse_latex(to_latex(tens)) == tens
             end
         end
+        # else its names would be in two sets in a later testset
+        delete!(Alakazam.SET_REGISTRY, "widecharset")
     end
 
     @testset "a name living in two sets cannot be resolved from the markup" begin
         # to_latex records the name and not the set it belongs to, so this is a real limit rather
-        # than an oversight. The answer is at least deterministic: sets are searched by name.
+        # than an oversight. a name in two sets throws an ArgumentError
         other = IndexSet("aaa_first_by_name", 4, (0, 4), lower)
         shared = Index("μ", other)
-        @test Alakazam._find_registered_index("μ") === shared      # "aaa..." sorts before "spacetime"
-        @test Alakazam._find_registered_index("μ") ===
-              Alakazam._find_registered_index("μ")                 # and stable across calls
-        # with the index bound in scope, LT prefers the binding and the ambiguity does not arise
-        @test LT"A_\mu" == Tensor("A", m => lower)
+        @test_throws ArgumentError Alakazam._find_registered_index("μ")
+        @test_throws ArgumentError parse_latex("A_{\\mu}")
+        # bound in scope as μ, LT uses the binding: no ambiguity
+        let μ = m
+            @test LT"A_\mu" == Tensor("A", m => lower)
+        end
         # drop just this set again; clearing the whole registry would strand the later testsets,
         # which resolve μ and ν through it rather than through a binding
         delete!(Alakazam.SET_REGISTRY, "aaa_first_by_name")
@@ -303,4 +314,181 @@
         @test strip(to_latex(Tensor(string(Alakazam.COMBINING_HAT, Alakazam.COMBINING_MACRON, "A")))) == "\\hat{\\overline{A}}"
     end
 
+    @testset "an index name in more than one set is an error" begin
+        let s1 = IndexSet("lt_amb_one", 4, lower), s2 = IndexSet("lt_amb_two", 4, lower)
+            Index("α", s1)
+            Index("α", s2)
+            @test_throws ArgumentError parse_latex("A_{\\alpha}")
+            α = Index("α", s2)                      # bound in scope, so LT uses this one
+            @test indices(LT"A_{\alpha}")[1][1].index_set === s2
+        end
+    end
+
+
+    @testset "the printed form round-trips: operators, names of several characters, coefficients" begin
+        let S = IndexSet("rt_S", 4, upper), G = IndexSet("rt_G", (0, 5), lower), Y = Coordinate("rt_Y", [S])
+            S.metric_type = nothing
+            mi, ni = Index(["m", "n"], S)
+            ϑ, β1 = Index(["ϑ", "β1"], G)
+            back(E) = parse_latex(to_latex(E))
+            same(E) = isZeroTens(simplify(TensorExpression(back(E)) - TensorExpression(E)))
+            φ, χ = Tensor("φ", Y), Tensor("χ", Y)
+            # a derivative is the operator registered under ∂, along Y, on what its bracket holds
+            E1 = PD("∂", φ, [Y], [mi => lower])
+            @test same(E1) && back(E1) isa Alakazam.OperatorSuperType
+            @test same(PD("∂", PD("∂", φ * χ, [Y], [ni => lower]), [Y], [mi => lower]))
+            @test same(2 * E1 - 1 // 3 * PD("∂", χ, [Y], [mi => lower]) * φ)
+            # an operator's slots in their order; an operator of several characters
+            @test same(Derivative("D", Tensor("B", Y), [Y], [mi => upper, ni => lower]))
+            @test same(Derivative("nab", Tensor("B", Y), [Y], [ni => lower]))
+            # the trace, set as the word \mathrm{Tr}
+            @test same(Trace(Gamma(m => lower) * Gamma(n => lower)))
+            # indices and a tensor of several characters, plain and decorated
+            E2 = Tensor("f", [β1 => upper, ϑ => upper])
+            @test back(E2) == E2
+            bd1 = Index(string(Alakazam.COMBINING_DOT) * "β1", G)
+            @test back(Tensor("vW", [bd1 => lower, ϑ => upper])) == Tensor("vW", [bd1 => lower, ϑ => upper])
+            # a letter in a font, as latexify writes 𝒲, \mathscr{W}
+            @test back(Tensor("𝒲", [β1 => lower])) == Tensor("𝒲", [β1 => lower])
+            # coefficients: a decimal, and imaginary ones as to_latex writes them
+            for c in (-2.5, im, -im // 3, 1 + im, -2 - 3im, 1.5 + 2.5im, -1 // 2 - im, 1 // 2 - 2 // 3 * im)
+                @test same(c * TensorExpression(E2))
+            end
+        end
+    end
+
+    # brackets with no power group a factor, 2(A+B) is 2A + 2B
+    let A = Tensor("A"), B = Tensor("B"), C = Tensor("C")      # constants: B was a field above
+        @test parse_latex("2\\left(A+B\\right)") == 2 * A + 2 * B
+        @test parse_latex("\\left(A+B\\right)C") == A * C + B * C
+    end
+    # wildcard names ?A and ??A keep their marks
+    @test occursin("??A", to_latex(Base.exp(Tensor("??A")) * Tensor("?B")))
+    @test occursin("?B", to_latex(Base.exp(Tensor("??A")) * Tensor("?B")))
+end
+
+@testset "LT: δ by its levels, a wildcard of one set, an operator on any set" begin
+    # a set without a metric, and a Euclidean one whose metric is named δ
+    C = IndexSet("ltw_curved", 3, upper, nothing)
+    E = IndexSet("ltw_gauge", 3, (0, 3), lower)
+    ϐ, ӂ = Index(["ϐ", "ӂ"], C)
+    ɣ, ɤ = Index(["ɣ", "ɤ"], E)
+
+    @testset "δ one up and one down of one set is the Kronecker delta, at one level the set's metric" begin
+        @test LT"\delta^{ϐ}_{ӂ}" isa KroneckerDelta                   #with no δ made on the set before
+        @test eliminate_kronecker(TensorExpression(LT"\delta^{ϐ}_{ӂ} A^{ӂ}")) == TensorExpression(Tensor("A", ϐ => upper))
+        @test !(LT"\delta_{ϐӂ}" isa Metric)                            #a set without a metric: a plain tensor
+        @test LT"\delta_{ɣɤ}" isa Metric                               #the set's metric, with no metric made before
+        @test name(LT"\delta^{ɣɤ}") == "δ"
+        @test LT"\delta^{ɣ}_{ɤ}" isa KroneckerDelta                   #not the metric at mixed levels
+        @test LT"\delta_{ɣɤ}" isa Metric                               #both made: still one of each
+        @test LT"\delta^{ɣ}_{ɤ}" isa KroneckerDelta
+        @test parse_latex("\\delta^{ɣ}_{ɤ}") isa KroneckerDelta
+        @test !(LT"\delta^{ϐ}_{ɤ}" isa KroneckerDelta)                #two sets: a plain tensor
+        @test !(LT"\eta_{ɣɤ}" isa Metric)                              #a name the set's metric does not have
+        # η over a Lorentzian set, which a Euclidean δ is not
+        L = IndexSet("ltw_lorentz", 4, upper, Metric)
+        ʉ, ɵ = Index(["ʉ", "ɵ"], L)
+        @test LT"\eta_{ʉɵ}" isa Metric && !(LT"\delta_{ʉɵ}" isa Metric)
+        @test contract_metrics(TensorExpression(LT"\eta_{ʉɵ} B^{ɵ}"), Metric) == TensorExpression(Tensor("B", ʉ => lower))
+        # a plain δ read first does not stand for the Kronecker delta after it
+        K = IndexSet("ltw_order", 3, upper, nothing)
+        ɯ, ɰ = Index(["ɯ", "ɰ"], K)
+        @test !(LT"\delta_{ɯɰ}" isa Metric)
+        @test LT"\delta^{ɯ}_{ɰ}" isa KroneckerDelta && parse_latex("\\delta^{ɯ}_{ɰ}") isa KroneckerDelta
+    end
+
+    @testset "??a: any index of the set of a" begin
+        P = LT"E_{??ϐ}^{??ɣ}"
+        @test isZeroTens(replace_pattern(TensorExpression(LT"E_{ӂ}^{ɤ}"), P, 0))
+        @test !isZeroTens(replace_pattern(TensorExpression(LT"E_{ɤ}^{ӂ}"), P, 0))       #sets the other way round
+        @test isZeroTens(replace_pattern(TensorExpression(LT"E_{ɤ}^{ӂ}"), LT"E_{?ϐ}^{?ɣ}", 0))   #?a: any set
+        @test replace_pattern(TensorExpression(LT"E_{ӂ}^{ɤ}"), P, LT"F_{??ϐ}^{??ɣ}") ==
+              TensorExpression(Tensor("F", ӂ => lower, ɤ => upper))
+        @test_throws ArgumentError parse_latex("E_{??ʒ}")                              #no index ʒ
+        # printed as written, so that it reads back
+        @test occursin("??ϐ", string(P)) && occursin("??", to_latex(P))
+        @test parse_latex(to_latex(P)) == P
+    end
+
+    @testset "an operator made on each set is one operator, so a wildcard of any set takes it" begin
+        Xc = Coordinate("ʃ", [C, E])
+        PartialDerivative("Ɖ", Xc, ϐ => lower)
+        PartialDerivative("Ɖ", Xc, ɣ => lower)
+        W = LT"Ɖ_{?k}\left(??A\right)"
+        @test W isa PartialDerivative
+        @test isZeroTens(replace_pattern(TensorExpression(LT"Ɖ_{ӂ}\left(A^{ϐ}(ʃ)\right)"), W, 0))
+        @test isZeroTens(replace_pattern(TensorExpression(LT"Ɖ_{ɤ}\left(A^{ϐ}(ʃ)\right)"), W, 0))
+        # one along another coordinate: the name alone does not say which
+        PartialDerivative("Ɖ", Coordinate("ʒ", [C]), ϐ => lower)
+        @test !(LT"Ɖ_{?k}\left(??A\right)" isa PartialDerivative)
+    end
+
+    @testset "\\epsilon on as many indices of one set, at one level, as it has dimensions is that set's ϵ" begin
+        E3 = IndexSet("ltw_e3", 3, upper, Metric, (0, 3))
+        ʣ, ʤ, ʥ, ʦ = Index(["ʣ", "ʤ", "ʥ", "ʦ"], E3)
+        @test LT"\epsilon_{ʣʤʥ}" isa EpsilonTensor                     #with no ϵ made on the set before
+        @test LT"\epsilon^{ʣʤʥ}" isa EpsilonTensor
+        @test parse_latex("\\epsilon_{ʣʤʥ}") isa EpsilonTensor
+        @test isZeroTens(simplify(LT"\epsilon_{ʣʤʥ} \epsilon^{ʣʤʦ}" - 2 * LT"\delta_{ʥ}^{ʦ}"))
+        @test !(LT"\epsilon_{ʣʤ}" isa EpsilonTensor)                   #fewer slots than dimensions: a tensor
+        @test !(LT"\epsilon_{ʣʤ}^{ʥ}" isa EpsilonTensor)               #two levels: a tensor
+        @test LT"\epsilon_{??ʣ ??ʤ ??ʥ}" isa EpsilonTensor
+        @test isZeroTens(replace_pattern(TensorExpression(LT"\epsilon_{ʣʤʥ} V^{ʥ}"), LT"\epsilon_{??ʣ ??ʤ ??ʥ} V^{??ʥ}", 0))
+        # a set whose metric is ϵ: the metric, as made
+        S2 = IndexSet("ltw_s2", 2, lower, fermionic, EpsilonTensor)
+        ʧ, ʨ = Index(["ʧ", "ʨ"], S2)
+        @test LT"\epsilon_{ʧʨ}" isa EpsilonTensor && LT"\epsilon^{ʧʨ}" isa EpsilonTensor
+        @test isZeroTens(simplify(LT"\epsilon_{ʧʨ}" - EpsilonTensor([ʧ => lower, ʨ => lower])))
+        # a set without a metric, and one of symbolic dimension (no ϵ of a known rank)
+        N2 = IndexSet("ltw_n2", 2, upper, nothing)
+        ʩ, ʬ = Index(["ʩ", "ʬ"], N2)
+        @test LT"\epsilon_{ʩʬ}" isa EpsilonTensor
+        SD = IndexSet("ltw_sd", Alakazam.Symbolics.variable(:ltw_D), upper, Metric)
+        ʭ, ʯ = Index(["ʭ", "ʯ"], SD)
+        @test !(LT"\epsilon_{ʭʯ}" isa EpsilonTensor)
+    end
+
+    @testset "\\partial is a derivative: the nth over several indices, along the coordinate of what it acts on" begin
+        M = IndexSet("ltw_m", 4, upper, Metric)
+        ʪ, ʫ, ʮ = Index(["ʪ", "ʫ", "ʮ"], M)
+        Xm = Coordinate("ӿ", M)
+        Coordinate("ӽ", M)
+        # with no ∂ made on the set, refused where no one coordinate holds it
+        @test_throws ArgumentError parse_latex("\\partial_{ʪ}\\left(U(ӿ, ӽ)\\right)")
+        @test_throws ArgumentError parse_latex("\\partial_{ʪ}\\left(K\\right)")
+        @test LT"\partial_{ʪ}\left(A_{ʫ}(ӿ)\right)" isa PartialDerivative       #∂ along ӿ, the coordinate of A
+        @test LT"\partial^{ʪ}_{ʫʮ}\left(B(ӿ)\right)" isa PartialDerivative
+        @test isZeroTens(simplify(LT"\partial_{ʪʫ}\left(B(ӿ)\right)" - LT"\partial_{ʪ}\left(\partial_{ʫ}\left(B(ӿ)\right)\right)"))
+        @test isZeroTens(simplify(LT"\partial_{ʪʫ}\left(B(ӿ)\right)" - LT"\partial_{ʫʪ}\left(B(ӿ)\right)"))
+        @test isZeroTens(simplify(apply_derivative(LT"\partial_{ʪ}\left(A_{ʫ}(ӿ) B(ӿ)\right)") -
+                                  LT"\partial_{ʪ}\left(A_{ʫ}(ӿ)\right) B(ӿ) + A_{ʫ}(ӿ) \partial_{ʪ}\left(B(ӿ)\right)"))
+        @test isZeroTens(replace_pattern(TensorExpression(LT"\partial_{ʫʪ}\left(B(ӿ)\right)"),
+                                         LT"\partial_{??ʪ ??ʫ}\left(B(ӿ)\right)", 0))
+        # a component index, as z of t, x, y, z: along its one coordinate
+        Cc = IndexSet("ltw_comp", 4, nothing, true)
+        ʦc = Index("ӻ", Cc)
+        @test isZeroTens(simplify(LT"\partial_{ӻ}\left(Z(ӿ)\right)" - PartialDerivative("∂", LT"Z(ӿ)", Xm, ʦc => lower)))
+        # a covariant derivative's slots are not split so
+        Derivative("∇", Xm, ʪ => lower)
+        @test LT"\nabla_{ʪ}\left(A_{ʫ}(ӿ)\right)" isa Derivative
+        @test !(LT"\nabla_{ʪʫ}\left(B(ӿ)\right)" isa OperatorSuperType)
+        # without a bracket a derivative acts on the next factor, and on that alone
+        n = length(registered("∂"))
+        for (bare, full) in ((LT"\partial_{ʪ} A_{ʫ}(ӿ)", LT"\partial_{ʪ}\left(A_{ʫ}(ӿ)\right)"),
+                             (LT"\nabla_{ʪ} A_{ʫ}(ӿ)", LT"\nabla_{ʪ}\left(A_{ʫ}(ӿ)\right)"),
+                             (LT"\partial^{ʪ}\partial_{ʪ} B(ӿ)", LT"\partial^{ʪ}\left(\partial_{ʪ}\left(B(ӿ)\right)\right)"),
+                             (LT"\partial_{ʪ} A_{ʫ}(ӿ) B(ӿ)", LT"\partial_{ʪ}\left(A_{ʫ}(ӿ)\right) B(ӿ)"),
+                             (LT"B(ӿ) \partial_{ʪ} A_{ʫ}(ӿ)", LT"B(ӿ) \partial_{ʪ}\left(A_{ʫ}(ӿ)\right)"),
+                             (LT"\partial_{ʪ} B(ӿ) \partial^{ʪ} B(ӿ)", LT"\partial_{ʪ}\left(B(ӿ)\right) \partial^{ʪ}\left(B(ӿ)\right)"),
+                             (LT"2 \partial_{ʪ} A_{ʫ}(ӿ) - \partial_{ʫ} A_{ʪ}(ӿ)",
+                              LT"2 \partial_{ʪ}\left(A_{ʫ}(ӿ)\right) - \partial_{ʫ}\left(A_{ʪ}(ӿ)\right)"),
+                             (parse_latex("\\partial_{ʪ} A_{ʫ}(ӿ)"), LT"\partial_{ʪ}\left(A_{ʫ}(ӿ)\right)"))
+            @test TensorExpression(bare) == TensorExpression(full)
+        end
+        @test LT"\partial_{ʪ} A_{ʫ}(ӿ)" isa PartialDerivative
+        # a name that is no derivative multiplies, and the derivative's own name is entered as no tensor
+        @test !any(t -> t isa OperatorSuperType, terms(LT"A_{ʪ} B"))
+        @test length(registered("∂")) == n && !any(v -> v.kind === Tensor, registered("∂"))
+    end
 end

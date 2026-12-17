@@ -13,6 +13,19 @@ struct GatesC <: AntisymMetricSuperType
 end
 Alakazam.conj_convention(::Type{GatesC}, S::IndexSet) = (upper, -1)
 
+# Gates' form: ψ_α = ψ^β C_{βα}, ψ^α = C^{αβ}ψ_β; mutable, so indices move in place
+mutable struct GatesForm <: AntisymMetricSuperType
+    data::Alakazam.TensorData
+    indices::Vector{Alakazam.IndexPair}
+end
+Alakazam.conj_convention(::Type{GatesForm}, S::IndexSet) = (upper, -1)
+Alakazam.antisym_contraction(c::GatesForm, slot::Integer) =
+    indices(c)[1][2] == lower ? (slot == 1 ? 1 : -1) : (slot == 2 ? 1 : -1)
+struct FrozenForm <: AntisymMetricSuperType     # immutable, so its indices cannot be raised or lowered
+    data::Alakazam.TensorData
+    indices::Vector{Alakazam.IndexPair}
+end
+
 @testset "Complex Conjugation" begin
 
     #setup
@@ -249,6 +262,52 @@ Alakazam.conj_convention(::Type{GatesC}, S::IndexSet) = (upper, -1)
         @test first_coef(TensorExpression(atref)) == 1
         away  = θ(α => upper, i => Alakazam._flip(su2.default_position))'
         @test first_coef(TensorExpression(away)) == s
+    end
+
+    @testset "a user's form raises and lowers by its convention" begin
+        g  = IndexSet("gform", 2, upper, GatesForm, fermionic)
+        gd = IndexSet("gformdot", 2, upper, GatesForm, fermionic)
+        g.conjugate = gd; gd.conjugate = g
+        a, b, c = Index(["gfa", "gfb", "gfc"], g); Index(["gfa", "gfb", "gfc"], gd)
+        C(p, i, j) = Metric([i => p, j => p])
+        ψ(i, p) = Tensor("gfψ", i => p)
+        @test C(lower, a, b) isa GatesForm && C(upper, a, b) isa GatesForm
+        @test simplify(C(upper, a, b) * C(lower, b, c)) == simplify(-1 * KroneckerDelta(a => upper, c => lower))   # C^{ab}C_{bc} = -δ^a_c
+        @test simplify(C(upper, a, b) * C(lower, a, b)) == 2
+        @test isZeroTens(simplify(ψ(a, lower) - ψ(b, upper) * C(lower, b, a)))          # ψ_α = ψ^β C_{βα}
+        @test isZeroTens(simplify(ψ(a, upper) - C(upper, a, b) * ψ(b, lower)))          # ψ^α = C^{αβ}ψ_β
+        @test isZeroTens(simplify(ψ(a, upper) * ψ(a, lower) + ψ(b, lower) * ψ(b, upper)))   # swapping the levels of a pair gives -1
+        @test first_coef(TensorExpression(C(lower, a, b)')) == -1                       # (C_{αβ})* = -C_{α̇β̇}
+        # a form's own slots: ε_a^b = δ_a^b by Alakazam's convention, C_a^b = -δ_a^b by Gates'
+        e = IndexSet("gform_eps", 2, upper, EpsilonTensor)
+        x, y = Index(["gfx", "gfy"], e)
+        @test Alakazam._form_relevel_sign(KroneckerDelta(x => upper, y => lower), [x => lower, y => lower]) == 1
+        @test Alakazam._form_relevel_sign(KroneckerDelta(a => upper, b => lower), [a => lower, b => lower]) == -1
+        @test Alakazam._form_relevel_sign(Metric([x => upper, y => upper]), [x => lower, y => lower]) == -1
+        # a free δ moves at Gates' signs: δ_{ab} = δ^c_b C_{ca} = -C_{ab}
+        V(i, p) = Tensor("gfV", i => p)
+        δab = KroneckerDelta(a => upper, b => lower)
+        @test isZeroTens(simplify(lower_all(δab) + C(lower, a, b)))
+        @test isZeroTens(simplify(lower_all(δab) * V(b, upper) - V(a, lower)))
+        @test isZeroTens(simplify(raise_all(δab) * V(b, lower) + V(a, upper)))
+        @test isZeroTens(simplify(flip_all(δab) * V(b, lower) + V(a, lower)))
+        E = δab + Tensor("gfF", [a => upper, b => lower])
+        @test isZeroTens(simplify(lower_all(E) * V(b, upper) - lower_all(E * V(b, upper))))
+        @test isZeroTens(simplify(raise_all(E) * V(b, lower) + raise_all(E * V(b, upper))))
+        # an immutable form cannot be built with its indices lowered
+        f = IndexSet("gform_frozen", 2, upper, FrozenForm)
+        z = Index("gfz", f); w = Index("gfw", f)
+        @test_throws ArgumentError Metric([z => lower, w => lower])
+        # also under a derivative, swapping the levels of a pair gives -1
+        let gsp = IndexSet("gform_sp", 3, upper, Metric)
+            gμ = Index("gfμ", gsp); gx = Coordinate("gform_x", gsp)
+            g∂(i, T) = Partial("∂", gx, i)(T)
+            gB(i, p) = Tensor("gfB", gx, i => p); gK(i, p) = Tensor("gfK", gx, i => p)
+            @test isZeroTens(simplify(g∂(gμ => lower, gK(a, lower)) * g∂(gμ => upper, gB(a, upper)) +
+                                      g∂(gμ => lower, gK(a, upper)) * g∂(gμ => upper, gB(a, lower))))
+            @test !isZeroTens(simplify(g∂(gμ => lower, gK(a, lower)) * g∂(gμ => upper, gB(a, upper)) -
+                                       g∂(gμ => lower, gK(a, upper)) * g∂(gμ => upper, gB(a, lower))))
+        end
     end
 
     @testset "a user convention reaches the fields" begin
@@ -499,6 +558,162 @@ Alakazam.conj_convention(::Type{GatesC}, S::IndexSet) = (upper, -1)
         cx = IndexSet("ccx", upper, fermionic, Spin(4))
         @test_throws ErrorException conjugates!(cx)
         @test cx.conjugate === nothing        # and the set is left as it was
+    end
+
+    @testset "conjugation keeps every contraction" begin
+        # whole expressions with an ϵ, δ or metric, on every kind of set: index counts kept, twice
+        # is the identity, (AB)' = B'A', two orders alike, partner names by their set's convention
+        CD, CM = Alakazam.COMBINING_DOT, Alakazam.COMBINING_MACRON
+        counts(e) = sort([(sum(values(free_indices(tt)); init=0), length(dummies(tt))) for (_, tt) in summands(TensorExpression(e))])
+        iszero_(e) = isZeroTens(simplify(e))
+
+        # (set, its conjugate, the mark on the conjugate's index names or nothing)
+        function family(kind, n)
+            nm = "ck_$(kind)_$n"
+            if kind === :real
+                S = IndexSet(nm, 2, lower, EpsilonTensor)
+                return (S, S, nothing)
+            elseif kind === :quaternionic
+                S = IndexSet(nm, 2, lower, EpsilonTensor, SUAlgebra{ℂ}(2)); S.conjugate = S
+                return (S, S, nothing)
+            end
+            S = IndexSet(nm, 2, lower, EpsilonTensor, fermionic)
+            Sc = IndexSet(nm * "c", 2, lower, EpsilonTensor, fermionic)
+            S.conjugate = Sc; Sc.conjugate = S
+            kind === :dotted && Index([string(CD, c) for c in ("α", "β", "γ")], Sc)
+            kind === :barred && Index([string(CM, c) for c in ("α", "β", "γ")], Sc)
+            return (S, Sc, kind === :barred ? CM : CD)             # :undeclared generates dots
+        end
+
+        for kind in (:dotted, :undeclared, :barred, :quaternionic, :real), round in 1:2
+            S, Sc, mark = family(kind, round)
+            α, β, γ = Index("α", S), Index("β", S), Index("γ", S)
+            ψ(i, p) = Tensor("ψ", ℂ, [i => p])
+            χ(i, p) = Tensor("χ", ℂ, [i => p])
+            ϵ(i, p, j, q) = EpsilonTensor([i => p, j => q])
+            exprs = [
+                ψ(α, upper) * ϵ(α, lower, β, lower) * χ(β, upper),        # contracted through ϵ
+                ψ(α, lower) * ϵ(α, upper, β, upper) * χ(β, lower),
+                ψ(α, upper) * χ(α, lower),                                # directly
+                KroneckerDelta(α => upper, β => lower) * ψ(β, upper) * χ(α, lower),   # through δ
+                ϵ(α, upper, β, upper) * ϵ(β, lower, γ, lower) * ψ(γ, upper) * χ(α, lower),
+                ϵ(α, lower, β, lower) * χ(β, upper),                      # one free index
+                ψ(α, upper) * χ(α, lower) + ψ(β, lower) * ϵ(β, upper, γ, upper) * χ(γ, lower),
+            ]
+            # second round reversed, so partner names are made in another order
+            round == 2 && (exprs = reverse(exprs))
+            for e in exprs
+                c = e'
+                @test counts(c) == counts(e)
+                @test iszero_((c)' - e)
+            end
+            # products reverse, with the ϵ's slots mapped like its neighbours'
+            A, B = ψ(α, upper) * ϵ(α, lower, β, lower), χ(β, upper)
+            @test iszero_((A * B)' - B' * A')
+            # one expression in two orders: the same sign before and after conjugating
+            e1 = ψ(α, upper) * ϵ(α, lower, β, lower) * χ(β, upper)
+            e2 = χ(β, upper) * ψ(α, upper) * ϵ(α, lower, β, lower)
+            s = iszero_(e1 - e2) ? 1 : -1
+            @test iszero_(e1 - s * e2) && iszero_(e1' - s * e2')
+            # every index name in the conjugate set carries the expected mark
+            if mark !== nothing
+                @test all(i -> Alakazam.indexmark(i.name)[1] === mark, Sc.indices)
+            end
+        end
+    end
+
+    @testset "operators conjugate: (O X)† = O†(X†)" begin
+        ost = IndexSet("ck_op_st", 4, upper, Metric)
+        osp = IndexSet("ck_op_sp", 2, lower, EpsilonTensor, fermionic)
+        ospc = IndexSet("ck_op_spc", 2, lower, EpsilonTensor, fermionic)
+        osp.conjugate = ospc; ospc.conjugate = osp
+        m, n = Index("μ", ost), Index("ν", ost)
+        α, β = Index("α", osp), Index("β", osp)
+        ox = Coordinate("ck_op_x", [ost])
+        ∂(i, p) = Partial("∂", ox, i => p)
+        A = Tensor("A", ℂ, [m => upper], ox)
+        ψ(i, p) = Tensor("ψ", ℂ, [i => p], ox)
+        χ(i, p) = Tensor("χ", ℂ, [i => p], ox)
+        iszero_(e) = isZeroTens(simplify(e))
+        counts(e) = sort([(sum(values(free_indices(tt)); init=0), length(dummies(tt))) for (_, tt) in summands(TensorExpression(e))])
+
+        # real derivative passes through, (∂_ν A^μ)† = ∂_ν (A^μ)†
+        @test iszero_((∂(n, lower)(A))' - ∂(n, lower)(A'))
+        @test iszero_(((∂(n, lower)(A))')' - ∂(n, lower)(A))
+        # the operand's spinor indices move to the partner set, contractions kept
+        for e in (∂(m, lower)(ψ(α, upper)) * EpsilonTensor([α => lower, β => lower]) * χ(β, upper) * A,
+                  ∂(m, lower)(ψ(α, upper) * χ(α, lower)) * Tensor("V", [m => upper]),
+                  ∂(m, upper)(∂(m, lower)(ψ(α, upper))) * χ(α, lower))
+            @test counts(e') == counts(e)
+            @test iszero_((e')' - e)
+        end
+        @test indices(operand(isTensor(∂(m, lower)(ψ(α, upper))')))[1][1].index_set === ospc
+        # products containing a derivative reverse
+        P, Q = ∂(m, lower)(ψ(α, upper)), χ(α, lower) * Tensor("V", [m => upper])
+        @test iszero_((P * Q)' - Q' * P')
+        # trace, Tr(MN)† = Tr(N†M†)
+        M, N = Mat("M", ℂ), Mat("N", ℂ)
+        @test iszero_(Alakazam.Trace(M * N)' - Alakazam.Trace(N' * M'))
+
+        # refused: an odd derivative and a variational derivative
+        oθ = Coordinate("ck_op_θ", [osp])
+        @test_throws ArgumentError (Partial("D", oθ, α => lower)(ψ(β, upper)))'
+        φ = Tensor("φ", ℂ, ox)
+        @test_throws ArgumentError (Alakazam.VariationalDerivative(φ * φ', φ))'
+    end
+
+    @testset "the dagger as an operator" begin
+        ds = IndexSet("ck_dag", 2, lower, EpsilonTensor, fermionic)
+        dsc = IndexSet("ck_dagc", 2, lower, EpsilonTensor, fermionic)
+        ds.conjugate = dsc; dsc.conjugate = ds
+        δa, δb = Index("α", ds), Index("β", ds)
+        e = Tensor("ψ", ℂ, [δa => upper]) * EpsilonTensor([δa => lower, δb => lower]) * Tensor("χ", ℂ, [δb => upper])
+        D = ✝(e)                                  # not applied until apply_dagger
+        @test D isa Dagger && operand(D) == TensorExpression(e)
+        @test copy(D) isa Dagger
+        @test isZeroTens(simplify(apply_dagger(D) - e'))
+        @test isZeroTens(simplify(e^✝ - e'))
+        # antilinear, (iψ)† = -iψ†
+        let dgψ = Tensor("ψ", ℂ, [δa => upper])
+            dgD = Dagger(im * dgψ)
+            @test isZeroTens(simplify(TensorExpression(dgD) + im * TensorExpression(Dagger(dgψ))))
+            @test !isZeroTens(simplify(TensorExpression(dgD) - im * TensorExpression(Dagger(dgψ))))
+            @test first_coef(2 * dgD) == -2im
+        end
+    end
+
+    @testset "a derivative action at other levels follows a user's form" begin
+        gs = IndexSet("glv_s", 2, upper, GatesForm, fermionic)
+        α, β, q1, q2 = Index(["glv_α", "glv_β", "glv_q1", "glv_q2"], gs)
+        θ = Coordinate("glv_θ", gs)
+        W = Tensor("glv_W", θ)
+        ψ(p) = Tensor("glv_ψ", [p], θ)
+        N(p) = Derivative("glv_N", θ, p)
+        @action N(α => lower)(ψ(β => lower)) = Metric([α => lower, β => lower]) * W
+        # each slot written at the declared level, with its convention's sign
+        function bridge(p, to, q)
+            p[2] == to && return (1, p)
+            g = Alakazam.generate_metric(p, q => op_pos(to))
+            return (antisym_contraction(g, 2) * g, q => to)
+        end
+        for lv in ((upper, upper), (upper, lower), (lower, upper))
+            (b1, nα) = bridge(α => lv[1], lower, q1); (b2, nβ) = bridge(β => lv[2], lower, q2)
+            want = b1 * b2 * apply_derivative(TensorExpression(N(nα)(ψ(nβ))))
+            @test isZeroTens(simplify(apply_derivative(TensorExpression(N(α => lv[1])(ψ(β => lv[2])))) - want))
+        end
+    end
+
+    @testset "hard_simplify turns a pair over at a user's form's sign" begin
+        gs = IndexSet("ghm_s", 2, upper, GatesForm, fermionic)
+        α, δ, ε, ζ, π = Index(["ghm_α", "ghm_δ", "ghm_ε", "ghm_ζ", "ghm_π"], gs)
+        θ = Coordinate("ghm_θ", gs)
+        ψ(p) = Tensor("ghm_ψ", [p], θ)
+        χ(p) = Tensor("ghm_χ", [p], θ)
+        𝒟(p, q) = Derivative("ghm_𝒟", θ, p, q, YoungTableau([1, 1], [1, 2]))
+        # both 𝒟's swapped and the pair between them turned over: -1 for any form
+        X = 𝒟(δ => upper, π => upper)(ψ(ζ => lower)) * 𝒟(ζ => upper, δ => lower)(χ(π => lower))
+        Y = 𝒟(α => upper, δ => lower)(ψ(ε => lower)) * 𝒟(δ => upper, ε => upper)(χ(α => lower))
+        @test isZeroTens(hard_simplify(X + Y)) && !isZeroTens(hard_simplify(X - Y))
     end
 
 end

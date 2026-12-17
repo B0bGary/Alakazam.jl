@@ -1,3 +1,10 @@
+# user-defined form lowering through its first slot, ε_{ab}F^a = F_b
+mutable struct MrForm <: AntisymMetricSuperType
+    data::Alakazam.TensorData
+    indices::Vector{Alakazam.IndexPair}
+end
+Alakazam.antisym_contraction(::MrForm, slot::Integer) = slot == 1 ? 1 : -1
+
 @testset "Lie Brackets and Matrix Reduction" begin
 
     #setup
@@ -201,5 +208,52 @@
     @test contract_adjacent(gfive*gfive, Alakazam.Gamma5)==1
     @test contract_adjacent(gfive*g1*gfive, Gamma5)==-g1
 
+    # only what was declared, not HH or another contraction; P_iP^i takes the metric's sign (-5H)
+    @matrix MrMx
+    let mes = IndexSet("mr_eps", 2, upper, EpsilonTensor), mss = IndexSet("mr_sym", 3, upper, Metric)
+        mi, mj = Index(["mr_i", "mr_j"], mes)
+        si = Index("mr_si", mss)
+        mP(i) = MrMx("P", i)
+        @mrule MrMx("P", mi => upper) * MrMx("P", mi => lower) = 5 * MrMx("H")
+        @test contract_adjacent(mP(mj => upper) * mP(mj => lower), MrMx) == 5 * MrMx("H")
+        @test contract_adjacent(mP(mj => lower) * mP(mj => upper), MrMx) == -5 * MrMx("H")
+        @test contract_adjacent(mP(si => lower) * mP(si => upper), MrMx) == 5 * MrMx("H")
+        @test contract_adjacent(MrMx("H") * MrMx("H"), MrMx) == MrMx("H") * MrMx("H")
+        @mrule MrMx("A", mi => upper) * MrMx("B", mj => upper) * MrMx("A", mi => lower) = MrMx("B", mj => upper)
+        mA(i) = MrMx("A", i); mB(i) = MrMx("B", i)
+        mk = Index("mr_k", mes)
+        @test contract_adjacent(mA(mk => upper) * mB(mi => upper) * mA(mk => lower), MrMx) == MrMx("B", mi => upper)
+        @test contract_adjacent(mA(mk => upper) * mB(mi => upper) * mA(mi => lower), MrMx) ==
+              mA(mk => upper) * mB(mi => upper) * mA(mi => lower)
+    end
 
+    # a rule at another level, by the set's convention: Q^aQ^b = Z^{ab} gives Z_c{}^b for Q_cQ^b
+    @matrix MrF
+    let fs = IndexSet("mr_fs", 2, upper, MrForm), (fa, fb, fc) = Index(["mr_fa", "mr_fb", "mr_fc"], fs)
+        @mrule MrF("Q", fa => upper) * MrF("Q", fb => upper) = Tensor("mr_Z", [fa => upper, fb => upper])
+        @test isZeroTens(simplify(contract_adjacent(MrF("Q", fc => lower) * MrF("Q", fb => upper), MrF) -
+                                  Tensor("mr_Z", [fc => lower, fb => upper])))
+    end
+
+    # lightcone components match only themselves: a rule for Q_+Q_+ skips Q_-Q_- and Q^+Q^+
+    @matrix MrL
+    @mrule MrL("Q", ℓ⁺ => lower) * MrL("Q", ℓ⁺ => lower) = MrL("P", ℓ⁺ => lower, ℓ⁺ => lower)
+    @test contract_adjacent(MrL("Q", ℓ⁺ => lower) * MrL("Q", ℓ⁺ => lower), MrL) == MrL("P", ℓ⁺ => lower, ℓ⁺ => lower)
+    for p in (ℓ⁻ => lower, ℓ⁺ => upper)
+        @test contract_adjacent(MrL("Q", p) * MrL("Q", p), MrL) == MrL("Q", p) * MrL("Q", p)
+    end
+
+    # odd matrices: {Q,Q̄} = K gives Q̄Q = -QQ̄ + K
+    let sp = IndexSet("mr_sp", 2, upper, EpsilonTensor, Alakazam.fermionic), (sa, sb) = Index(["mr_sa", "mr_sb"], sp)
+        Q, Qb = Alakazam.Matrix("mr_Q", sa => upper), Alakazam.Matrix("mr_Qb", sb => upper)
+        K = Tensor("mr_K", [sa => upper, sb => upper])
+        @anticommutator {Q, Qb} = TensorExpression(K)
+        custom_sort_order!(["mr_Q", "mr_Qb"])
+        @test isZeroTens(simplify(Q * Qb + Qb * Q - K))
+        @test isZeroTens(simplify(expand_commutators(Lie(Q, Qb, 1)) - (Q * Qb + Qb * Q)))
+        Alakazam.remove_commutator!(Q, Qb)
+        @commutator [Q, Qb] = 0
+        @test isZeroTens(simplify(Q * Qb - Qb * Q))
+        Alakazam.remove_commutator!(Q, Qb)
+    end
 end

@@ -38,8 +38,8 @@ Alakazam can also parse tensors in a variety of ways, including from LaTeX, usin
 ```julia
 T = @Tensor T_μν^τ
 T = T"T_μν^τ"
-T = LT"T_\mu\nu^\tau"
-    # T^{μ∘τ}_{∘ν∘}
+T = LT"T_{\mu\nu}^\tau"
+    # T^{∘∘τ}_{μν∘}
 ```
 
 Arbitrary symmetries are supported by Young tableaux, and are recognised by simplification algorithms
@@ -59,8 +59,8 @@ bianchi = R(μ,ν,σ,τ) + R(μ,σ,τ,ν) + R(μ,τ,ν,σ)
 
 Non-commuting matrix objects are also supported, with commutation relations
 ```julia
-X=Matrix("X",μ=>upper)
-P=Matrix("P",ν=>upper)
+X=Mat("X",μ=>upper)
+P=Mat("P",ν=>upper)
 @commutator [X, P] = im * Metric(μ=>upper, ν=>upper)
 simplify(X*P - P*X)                 # iη^{μ,ν}
 ```

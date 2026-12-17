@@ -17,20 +17,33 @@ The statistics an algebra implies for indices carrying it, or `nothing` where it
 default_grading(::LieAlgebraSuperType) = nothing
 default_grading(::SpinAlgebra) = fermionic
 
+"""
+Lock for adding indices or sets; lookups take none (lists are replaced, never edited).
+"""
+const _INDEX_LOCK = ReentrantLock()
+
+# dimension as stored: Int, or Num for a symbolic D
+_dimension_value(d::Integer) = Int(d)
+function _dimension_value(d::Num)
+   v = Symbolics.value(d)
+   v isa Number || return d
+   isinteger(v) || throw(ArgumentError("a dimension is a whole number or a symbol, not $d"))
+   return Int(v)
+end
 
 mutable struct IndexSet
    name::String
-   range::Int
-   signature::Tuple{Int64,Int64}
+   range::Union{Int,Num}                         #the dimension; symbolic (a Symbolics Num, as D) where not a number
+   signature::Tuple{Int,Union{Int,Num}}          #(negative, positive) directions; the second symbolic with the range
    metric_type::Union{Type{<:MetricSuperType},Nothing}
-   indices::Vector{IndexSuperType}
+   @atomic indices::Vector{IndexSuperType}       #replaced whole under _INDEX_LOCK when it grows, see _add_index!
    default_position::IndexPosition
    grading::Int
    conjugate::Union{IndexSet,Nothing}
    algebra::Union{LieAlgebraSuperType,Nothing}
    islightcone::Bool
    metric_function::Vector{CoordinateSuperType} #the coordinates the set's metric depends on; empty if flat. See metric_function!
-   function IndexSet(name::String, args...)
+   function IndexSet(name::String, @nospecialize(args...))     #compiled once, not for each mix of argument types
       range = 4
       metric_type = Metric
       signature = nothing
@@ -46,11 +59,18 @@ mutable struct IndexSet
          if arg isa Int
             range = arg
             push!(given, :range)
+         elseif arg isa Union{Num,SymbolicUtils.BasicSymbolic}
+            # symbolic dimension D (an integer value becomes that integer)
+            range = _dimension_value(Num(arg))
+            push!(given, :range)
          elseif arg isa Type{<:MetricSuperType}
             metric_type = arg
             push!(given, :metric_type)
          elseif arg isa Tuple{Int64,Int64}
             signature = arg
+         elseif arg isa Union{Tuple,AbstractVector} && length(arg) == 2 && arg[1] isa Integer &&
+                arg[2] isa Union{Num,SymbolicUtils.BasicSymbolic}
+            signature = (Int(arg[1]), _dimension_value(Num(arg[2])))
          elseif arg isa Vector{Int64}
             if length(arg)!=2
                println("Signature "*string(arg)*" is invalid. Signatures should have two numbers.")
@@ -63,7 +83,9 @@ mutable struct IndexSet
             grading=arg.grading
             push!(given, :grading)
          elseif arg isa Nothing
-            nothing
+            # no metric: indices cannot be raised or lowered
+            metric_type = nothing
+            push!(given, :metric_type)
          elseif arg isa LieAlgebraSuperType
             algebra=arg
          elseif arg isa Bool
@@ -91,11 +113,11 @@ mutable struct IndexSet
             signature = (0, range) #otherwise, euclidean
          end
       else
-         range = signature[1] + signature[2]
+         range = _dimension_value(signature[1] + signature[2])
       end
       res=new(name, range, signature, metric_type, Vector{IndexSuperType}(), default_position, grading, conjugate,algebra,islightcone, CoordinateSuperType[])
       global SET_REGISTRY
-      SET_REGISTRY[name]=res
+      @lock _INDEX_LOCK SET_REGISTRY[name]=res
       return res
    end
 
@@ -106,22 +128,45 @@ const forbidden=Set(["*","?","_","{","}","[","]","^","(",")","∘"])
 
 valid_name(name::String)= (name in forbidden) ? error("Index name \"$name\" is reserved for internal logic.") : name
 
+# the set's index of this name, or nothing
+function _named_index(s::IndexSet, name::String)
+   for idx in (@atomic :acquire s.indices)
+      idx.name == name && return idx
+   end
+   return nothing
+end
+
+# a name already in the set must keep its kind (index or wildcard)
+# checked only: returning a concrete type made big files compile ~10x slower
+function _same_kind(idx, kind, s::IndexSet)
+   idx isa kind && return nothing
+   throw(ArgumentError("the index set \"$(s.name)\" already has $(idx isa Index ? "an index" : "a wildcard") named " *
+                       "$(idx.name); give the $(kind === Index ? "index" : "wildcard") a name of its own"))
+end
+
+# append to a fresh copy of the list (lock-free reads); under _INDEX_LOCK
+_add_index!(s::IndexSet, i) = (@atomic :release s.indices = push!(copy(s.indices), i); i)
 
 mutable struct Index <: IndexSuperType
    name::String
    index_set::IndexSet
    uid::UInt64
    function Index(name::String, index_set::IndexSet)
-      for idx in index_set.indices
-         if idx.name == name #stop double creation
-            return idx
-         end
+      name = _mark_first(name)
+      idx = _named_index(index_set, name)
+      idx === nothing || (_same_kind(idx, Index, index_set); return idx)            #stop double creation
+      lock(_INDEX_LOCK)
+      try
+         # again: another thread may have made it
+         idx = _named_index(index_set, name)
+         idx === nothing || (_same_kind(idx, Index, index_set); return idx)
+         return _add_index!(index_set, new(valid_name(name), index_set, hash(name, hash(index_set.name))))
+      finally
+         unlock(_INDEX_LOCK)
       end
-      temp = new(valid_name(name), index_set, hash(name, hash(index_set.name)))
-      push!(index_set.indices, temp)
-      return temp
    end
    function Index(name::String)
+      name = _mark_first(name)
       s = IndexSet("")
       return new(valid_name(name), s, hash(name, hash("")))
    end
@@ -161,22 +206,36 @@ mutable struct DummyPatternIndex <: IndexSuperType
    index_set::IndexSet
    uid::UInt64
    function DummyPatternIndex(name::String, index_set::IndexSet)
-      for idx in index_set.indices
-         if idx.name == name
-            return idx
-         end
+      name = _mark_first(name)
+      idx = _named_index(index_set, name)
+      idx === nothing || (_same_kind(idx, DummyPatternIndex, index_set); return idx)
+      lock(_INDEX_LOCK)
+      try
+         idx = _named_index(index_set, name)
+         idx === nothing || (_same_kind(idx, DummyPatternIndex, index_set); return idx)
+         return _add_index!(index_set, new(name, index_set, hash(name, hash(index_set.name))))
+      finally
+         unlock(_INDEX_LOCK)
       end
-      temp = new(name, index_set, hash(name, hash(index_set.name)))
-      push!(index_set.indices, temp)
-      return temp
    end
 
    function DummyPatternIndex(name::String)
+      name = _mark_first(name)
       return new(name, IndexSet(""), hash(name, hash("")))
    end
    function DummyPatternIndex(names::Vector{String}, index_set::IndexSet)
       return [DummyPatternIndex(name, index_set) for name in names]
    end
+end
+
+# wildcard for any index of i's set (??a)
+_set_wildcard(i::IndexSuperType) = DummyPatternIndex("ʷ" * i.name, i.index_set)
+
+# (mark, name) for printing: ? or ?? for wildcards, "" otherwise
+function _wild_mark(i::IndexSuperType)
+   i isa DummyPatternIndex || return ("", i.name)
+   startswith(i.name, "ʷ") && !isempty(i.index_set.name) && return ("??", String(chop(i.name; head=1, tail=0)))
+   return ("?", i.name)
 end
 
 mutable struct Coordinate <: CoordinateSuperType
@@ -211,7 +270,7 @@ const ↓ = lower
 Declare how an index set behaves under conjugation, by pointing it at the set its indices land in.
 """
 function conjugates!(a::IndexSet, b::IndexSet)
-    a.range == b.range || error(
+    isequal(a.range, b.range) || error(
         "index sets \"$(a.name)\" and \"$(b.name)\" cannot be conjugates: their ranges are " *
         "$(a.range) and $(b.range), and a representation has the same dimension as its conjugate.")
     a.grading == b.grading || error(
@@ -372,7 +431,8 @@ end
 
 Base.hash(a::Coordinate, h::UInt) = hash(a.index_set, hash(a.name, h))
 
-Base.hash(a::IndexSet, h::UInt) = hash(a.default_position, hash(a.range, hash(a.name, h)))
+# _stable_hash: Symbolics' hash of D differs between Julia builds
+Base.hash(a::IndexSet, h::UInt) = hash(a.default_position, _stable_hash(a.range, hash(a.name, h)))
 #uid compare should be faster
 function ==(a::Index, b::Index)
     a.uid == b.uid && return true
@@ -394,7 +454,7 @@ end
 
 
 function ==(a::IndexSet, b::IndexSet)
-   return a.name == b.name && a.range == b.range && a.default_position == b.default_position
+   return a.name == b.name && isequal(a.range, b.range) && a.default_position == b.default_position
 end
 # Base.hash(a::IndexSet, h::UInt) = hash((a.name, a.range, a.default_position), h)
 
@@ -409,6 +469,9 @@ isLightcone(I::IndexSuperType) = I.index_set.islightcone
 function isLightcone(i::Pair{I,IndexPosition}) where {I<:IndexSuperType}
     return i[1].index_set.islightcone
 end
+
+"""Lightcone indices are fixed components, so a lightcone index only matches itself at the same level."""
+_same_component(p::Pair, q::Pair) = !isLightcone(p) || p == q
 
 
 function Base.show(io::IO, C::Coordinate)
@@ -434,10 +497,8 @@ function Base.show(io::IO, C::Vector{Coordinate})
 end
 
 function Base.show(io::IO, I::IndexSuperType)
-   if typeof(I) == DummyPatternIndex
-      print(io, "?")
-   end
-   print(io, _display_name(I.name))
+   (mark, nm) = _wild_mark(I)
+   print(io, mark, _display_name(nm))
 end
 
 function Base.show(io::IO, I::IndexPosition)
@@ -594,6 +655,40 @@ identifier.
 """
 const INDEX_SUFFIXES = (("dot", COMBINING_DOT), ("bar", COMBINING_MACRON),
                         ("hat", COMBINING_HAT), ("tilde", COMBINING_TILDE))
+
+"""Whether `c` is one of the decorations of [`INDEX_SUFFIXES`](@ref)."""
+_is_mark(c::Char) = any(m -> c == m, (mk for (_, mk) in INDEX_SUFFIXES))
+
+"""Maps each precomposed letter carrying only these marks to its base letter followed by its marks."""
+const _PRECOMPOSED = let d = Dict{Char,Vector{Char}}()
+    for u in 0x00C0:0x1FFF
+        isvalid(Char, u) || continue
+        n = collect(Base.Unicode.normalize(string(Char(u)), :NFD))
+        length(n) > 1 && all(_is_mark, n[2:end]) && (d[Char(u)] = n)
+    end
+    d
+end
+
+"""
+Put each mark in front of the letter it decorates (the one form for decorated names).
+"""
+function _mark_first(s::AbstractString)
+    isascii(s) && return String(s)            # ASCII has no marks or precomposed letters
+    any(c -> _is_mark(c) || haskey(_PRECOMPOSED, c), s) || return String(s)
+    out = Char[]
+    for c in s
+        if _is_mark(c) && !isempty(out) && !_is_mark(out[end]) && !(out[end] in "^_{}*? ")
+            j = length(out)                   # typed after its letter: move it before the letter and its marks
+            while j > 1 && _is_mark(out[j-1])
+                j -= 1
+            end
+            insert!(out, j, c)
+        else
+            append!(out, reverse(get(_PRECOMPOSED, c, [c])))
+        end
+    end
+    return String(out)
+end
 
 """
     _split_index_suffix(s) -> (mark, suffix, base)

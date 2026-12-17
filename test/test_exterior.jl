@@ -131,4 +131,27 @@
             Tensor("Di", [Index("bi", bare)=>lower]))
     end
 
+    # another set's index is a spectator: d and wedges antisymmetrise over the coordinate's set
+    if 1==1
+        ms = IndexSet("ext_manifold", (0, 3), lower)
+        ma, mb, mc, md = Index(["ext_ma", "ext_mb", "ext_mc", "ext_md"], ms)
+        xm = Coordinate("ext_xm", [ms])
+        fl = IndexSet("ext_flavour", 2, upper)
+        fi = Index("ext_fi", fl)
+        αf = Tensor("αf", [fi=>upper], xm)
+        @test exterior_derivative(αf, xm, ma) == TensorExpression(PartialDerivative("∂", xm, ma=>lower)(αf))
+        Bf = AntisymmetricTensor("Bf", [mb=>lower, mc=>lower], xm)
+        Cf = Tensor("Cf", [md=>lower], xm)
+        @test isZeroTens(simplify((αf ∧ Bf) ∧ Cf - αf ∧ (Bf ∧ Cf)))
+        @test !isZeroTens(simplify((αf ∧ Bf) ∧ Cf - αf * Bf * Cf))
+
+        # d along an index already a dummy in the wedge: the dummy is renamed
+        Ai = Tensor("Ai", [xb=>lower], xx)
+        Bi = Tensor("Bi", [xc=>lower], xx)
+        W = Ai ∧ Bi
+        dm = first(dummies(first(summands(W))[2]))
+        dW = exterior_derivative(W, xx, dm)
+        @test isZeroTens(simplify(apply_derivative(dW - (exterior_derivative(Ai, xx, dm) ∧ Bi - Ai ∧ exterior_derivative(Bi, xx, dm)))))
+    end
+
 end

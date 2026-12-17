@@ -33,6 +33,9 @@
     let A = Tensor("nA", x)
         @test drop_nilpotent(TensorExpression(θp * θp * A) + TensorExpression(θp * A), [θp, θbp]) ==
               TensorExpression(θp * A)
+        # ∂_θ removes a θ, so ∂_θ(θ⁺A)θ⁺ = Aθ⁺ is order one and kept
+        E = TensorExpression(∂θ(θp * A) * θp)
+        @test drop_nilpotent(E, [θp, θbp]) == E
     end
     # reading a component off the expansion agrees with hunting for its label
     @test c(W, 1, 0) == only(t for (_, tt) in summands(W) for t in terms(tt)

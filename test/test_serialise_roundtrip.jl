@@ -43,6 +43,17 @@ end
         @test s.grading == bosonic.grading
     end
 
+    # a set without a metric comes back without one, header and all
+    clear_global!(); Alakazam.clear_commutators!()
+    nm = IndexSet("nometric", 3, upper, nothing, fermionic)
+    rt_p, rt_q = Index(["rt_p", "rt_q"], nm)
+    save(TensorExpression(Tensor("Q", [rt_p => upper, rt_q => lower])), _RT * "_nometric", true)
+    clear_global!()
+    _ = @load (_RT * "_nometric")
+    @test SET_REGISTRY["nometric"].metric_type === nothing
+    @test dimension(SET_REGISTRY["nometric"]) == 3
+    @test SET_REGISTRY["nometric"].grading == fermionic.grading
+
     ###########################################################################
     # concrete types, which the commutator key depends on
     ###########################################################################
@@ -168,6 +179,15 @@ end
         @test idm.index_set !== nothing                      # the space must survive
         @test idm.index_set.name == "spacetime"
     end
+    # γ5 keeps its spacetime the same way
+    st6g = IndexSet("spacetime_g5", 4, lower, Metric)
+    save(TensorExpression(Gamma5(st6g)), _RT, true)
+    clear_global!()
+    let back = @load _RT
+        g5 = terms(first_summand(back))[1]
+        @test g5 isa Gamma5 && g5.index_set !== nothing && g5.index_set.name == "spacetime_g5"
+        @test isZeroTens(reduce_trace(Trace(g5)))
+    end
 
     ###########################################################################
     # non-default signature
@@ -253,6 +273,22 @@ end
         back = Alakazam.from_json_value(d, Main)
         @test back.where_it_lives === us                        # identity, not a copy
         @test back.label == "tag" && back.n == 7
+    end
+
+    ###########################################################################
+    # a δ or metric saved at levels it cannot take is refused on loading
+    ###########################################################################
+    clear_global!(); Alakazam.clear_commutators!()
+    let sl = IndexSet("levelset", 4, upper, Metric)
+        lμ, lν = Index(["lμ", "lν"], sl)
+        dδ = Alakazam.to_dict(KroneckerDelta(lμ => upper, lν => lower))
+        @test Alakazam.from_json_value(dδ, Main) == KroneckerDelta(lμ => upper, lν => lower)
+        dδ["data"]["indices"][2]["position"] = dδ["data"]["indices"][1]["position"]     # both raised
+        @test_throws Alakazam.InvalidKroneckerIndices Alakazam.from_json_value(dδ, Main)
+        dg = Alakazam.to_dict(Metric([lμ => upper, lν => upper]))
+        @test Alakazam.from_json_value(dg, Main) == Metric([lμ => upper, lν => upper])
+        dg["data"]["indices"][2]["position"] = !dg["data"]["indices"][2]["position"]     # one up, one down
+        @test_throws ArgumentError Alakazam.from_json_value(dg, Main)
     end
 
     ###########################################################################
@@ -345,7 +381,8 @@ end
     clear_global!()
     _ = @load _RT
     @test !isempty(Alakazam.DERIVATIVE_EXPANSIONS)
-    @test haskey(Alakazam.DERIVATIVE_EXPANSIONS, "De")
+    # keyed by the derivative's name and coordinates
+    @test haskey(Alakazam.DERIVATIVE_EXPANSIONS, Alakazam._identified_name(De))
 
     ###########################################################################
     # TensorData payload: weights, labels, function_of
@@ -457,6 +494,58 @@ end
     second_load = load(_RT * "_hdr2")
     @test length(SET_REGISTRY) == n_sets
     @test first_load == second_load
+
+    ###########################################################################
+    # coefficients come back exactly: a rational as two integers, a Num as its expression
+    ###########################################################################
+    clear_global!()
+    cs = IndexSet("rt_coefs", 4, upper)
+    ca = Index("rt_ca", cs)
+    A = Tensor("rt_A", ca => upper)
+    rn = Symbolics.variable(:rt_n)
+    for c in (1//3, -22//7, 1//3 + (2//7)im, im, 2 + 3im, 0.1, π, rn, (1//3) * rn, im * rn, (2 + im // 3) * rn^2)
+        save(c * A, _RT * "_coef")
+        r = load(_RT * "_coef")
+        @test isZeroTens(simplify(r - c * A))
+        @test isequal(first(Alakazam.summands(r))[1], first(Alakazam.summands(c * A))[1])
+    end
+    # legacy format: a rational as a float, a complex number's parts as numbers
+    @test Alakazam.reconstruct(Rational{Int}, Dict("value" => 1/3)) === 1//3
+    @test Alakazam.reconstruct(Complex{Int}, Dict("value" => Dict("re" => 1, "im" => 2))) === 1 + 2im
+
+    # a collection of expressions, with plain values among them, comes back as it was
+    let E = TensorExpression(A) + 1//3 * Tensor("rt_B", ca => upper), T = Tensor("rt_B", ca => lower), nm = _RT * "_many"
+        for v in ([E, 2E], (E, T), (; E, label="first", n=3), Dict("a" => E, "b" => 2E), Dict(:a => [E, E], :b => [2E]),
+                  Dict(1 => E, 22 => T), Any[E, 1//2, 2 + 3im, 0.5, "text", :sym, 'c', nothing, true], [E 2E; 3E 4E],
+                  [("x", E), ("y", 2E)], ["k" => E], TensorExpression[], Dict{String,Any}("in" => Dict("deep" => (E, [T]))))
+            save(v, nm)
+            r = load(nm)
+            @test r == v && typeof(r) == typeof(v)
+            @test from_JSON(to_JSON(v)) == v
+        end
+        save([rn, 2rn * E], nm)
+        @test isequal(load(nm)[1], rn) && isZeroTens(simplify(load(nm)[2] - 2rn * E))
+        # what cannot be read back is refused, and the file left as it was
+        kept = read(nm * ".json", String)
+        for v in (Dict(T => E), Set([E]), [Dict((1, 2) => E)])
+            @test_throws ArgumentError save(v, nm)
+        end
+        @test read(nm * ".json", String) == kept
+    end
+
+    # an index set of symbolic dimension is rebuilt with it, its signature too
+    let sD = Symbolics.variable(:rt_D), sS = IndexSet("rt_symdim", sD, upper, Metric)
+        sa, sb = Index(["rt_sa", "rt_sb"], sS)
+        E = Metric([sa => upper, sb => upper]) * Tensor("rt_SX", [sa => lower]) * Tensor("rt_SX", [sb => lower])
+        save(TensorExpression(E), _RT * "_symdim", true)
+        delete!(SET_REGISTRY, "rt_symdim")
+        r = load(_RT * "_symdim")
+        S2 = SET_REGISTRY["rt_symdim"]
+        @test S2 !== sS && isequal(S2.range, sD) && isequal(S2.signature, (1, sD - 1)) && S2.metric_type === Metric
+        s2a, s2b = get_index("rt_sa", S2), get_index("rt_sb", S2)
+        tr = simplify(KroneckerDelta([s2a => upper, s2b => lower]) * KroneckerDelta([s2b => upper, s2a => lower]))
+        @test isequal(Symbolics.simplify(first_coef(TensorExpression(tr)) - sD), 0)
+    end
 
     clear_global!(); Alakazam.clear_commutators!()
 end

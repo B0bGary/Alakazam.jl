@@ -17,6 +17,20 @@
     @test Alakazam. zero()==TensorExpression()
     @test Alakazam. zero()==0
     @test Alakazam. zero()==0.0
+    # zero() is one shared object: nothing may change it, ≅ and canonicalise included
+    let zero0 = Alakazam.zero(), Tz = Tensor("Tz", a=>lower), CP = Alakazam.CoeffPair
+        @test isempty(summands(zero0)) && length(zero0) == 0
+        @test Tz ≅ Tz
+        @test canonicalise(Tz - Tz) == 0
+        zero_raw = TensorExpression(Alakazam._RAW, CP[CP(0, TensorTerm(TensorSuperType[]))])
+        @test canonicalise(zero_raw, true) == 0 && length(zero_raw) == 1
+        @test Alakazam.zero() === zero0 && isempty(summands(zero0))
+        # canonicalise(E, true) may reuse E, but builds its result apart from it
+        Tz_twice = TensorExpression(Alakazam._RAW, CP[CP(1, TensorTerm(TensorSuperType[Tz])), CP(1, TensorTerm(TensorSuperType[Tz]))])
+        @test canonicalise(Tz_twice, true) == 2Tz && length(Tz_twice) == 2
+        # either form of zero prints as 0
+        @test to_latex(Alakazam.zero()) == "0" && to_latex(TensorExpression()) == "0" && to_latex(copy(Tz - Tz)) == "0"
+    end
     ##############
     #basic creation
     T1=Tensor("T")

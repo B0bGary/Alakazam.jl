@@ -4,9 +4,9 @@
 mutable struct Trace <: TraceSuperType
     data::OperatorData
     Trace(operand::Tensorial, args...) =
-        new(OperatorData("Tr", TensorExpression(operand), args...))
+        _register!(new(OperatorData("Tr", TensorExpression(operand), args...)))
     Trace(args...) =
-        new(OperatorData("Tr", zero(), args...))
+        _register!(new(OperatorData("Tr", zero(), args...)))
     Trace(d::OperatorData) = new(d)
 end
 
@@ -18,18 +18,19 @@ eliminate_trace(T::Tensorial)=reduce_trace(factor_trace(T))
 
 
 
-"""Position of the `n`th factor of `fs` that is (or is not) a matrix."""
+"""Position of the `n`th factor of `fs` that is (or is not) a matrix. An operator acting on a matrix counts as one."""
 function _findnth(fs, want_matrix::Bool, n::Int)
     seen = 0
     @inbounds for k in eachindex(fs)
-        (fs[k] isa MatrixSuperType) == want_matrix || continue
+        _matrix_valued(fs[k]) == want_matrix || continue
         (seen += 1) == n && return k
     end
     return 0
 end
 
 """
-Factors out scalars from a trace, leaving only <:MatrixSuperType inside. Returns a TensorExpression.
+Factors out scalars from a trace, leaving only matrices (and operators acting on them) inside.
+Returns a TensorExpression.
 Uses linearity, `str(aM1 + bM2) = a*str(M1) + b*str(M2)`, respects commutators and grading. 
 A summand with no matrices at all leaves an explicit `IdMatrix` inside.
 """
@@ -42,7 +43,8 @@ function factor_trace(Tr::TraceSuperType)
         fs = terms(tt)
         nmat = 0
         for f in fs
-            f isa MatrixSuperType && (nmat += 1)
+            # an operator on a matrix counts as one
+            _matrix_valued(f) && (nmat += 1)
         end
         m += 1
 
@@ -56,7 +58,7 @@ function factor_trace(Tr::TraceSuperType)
         rest = Vector{TensorSuperType}(undef, nrest + 1)   # +1 slot for the trace itself
         i = j = 0
         for k in eachindex(fs)
-            if fs[k] isa MatrixSuperType
+            if _matrix_valued(fs[k])
                 mats[i+=1] = fs[k]
             else
                 rest[j+=1] = fs[k]

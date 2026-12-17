@@ -29,7 +29,7 @@ function generate_superfield_naive(name::String, extra_inds::Vector{Pair{I,Index
     gdict=Dict()
     gdictbar=Dict()
     gs=[gdict, gdictbar]
-    tex= zero()
+    parts = CoeffPair[]
     length(grassmann_basis) <= 2 || error("Basis should be a single real Grassmann, or two complex conjugate Grassmann.")
     for i in 1:length(grassmann_basis)
         g=grassmann_basis[i]
@@ -77,7 +77,7 @@ function generate_superfield_naive(name::String, extra_inds::Vector{Pair{I,Index
 
                         combined_inds = Pair{IndexSuperType,IndexPosition}[vcat(extra_inds, sp1inds, sp2inds, fl1inds, fl2inds)...]
                         ψ=Tensor(name, combined_inds, xc, "("*string(o1)*","*string(o2)*")"=>lower)
-                        tex += newterm * ψ
+                        append!(parts, summands(TensorExpression(newterm * ψ)))
                     end
                 end
             else
@@ -96,13 +96,13 @@ function generate_superfield_naive(name::String, extra_inds::Vector{Pair{I,Index
                     vcat(extra_inds, sp1inds, fl1inds)...
                 ]
                 ψ = Tensor(name, combined_inds, xc, "("*string(o1)*")"=>lower)
-                tex += newterm * ψ
+                append!(parts, summands(TensorExpression(newterm * ψ)))
             end
         end
 
     end
 
-    return tex
+    return TensorExpression(parts)
 end
 
 
@@ -124,7 +124,7 @@ function generate_superfield(name::String, extra_inds::Vector{Pair{I,IndexPositi
     gdict = Dict()
     gdictbar = Dict()
     gs = [gdict, gdictbar]
-    tex = Alakazam. zero()
+    parts = CoeffPair[]
     nextra = length(extra_inds)
     length(grassmann_basis) <= 2 || error("Basis should be a single real Grassmann, or two complex conjugate Grassmann.")
     for i in 1:length(grassmann_basis)
@@ -167,7 +167,7 @@ function generate_superfield(name::String, extra_inds::Vector{Pair{I,IndexPositi
                         new_tab = _place_tableaux(nextra, [(sp1, _nslots(t1, spt1)), (sp2, _nslots(t2, spt2)),
                                                            (fl1, _nslots(t1, flt1)), (fl2, _nslots(t2, flt2))])
                         ψ = Tensor(name, combined_inds, new_tab, xc, "(" * string(o1) * "," * string(o2) * ")" => lower)
-                        tex += newterm * ψ
+                        append!(parts, summands(TensorExpression(newterm * ψ)))
                     end
                 end
             else
@@ -180,11 +180,11 @@ function generate_superfield(name::String, extra_inds::Vector{Pair{I,IndexPositi
                 combined_inds = Pair{IndexSuperType,IndexPosition}[vcat(extra_inds, sp1inds, fl1inds)...]
                 new_tab = _place_tableaux(nextra, [(sp1, _nslots(t1, spt1)), (fl1, _nslots(t1, flt1))])
                 ψ = Tensor(name, combined_inds, new_tab, xc, "(" * string(o1) * ")" => lower)
-                tex += newterm * ψ
+                append!(parts, summands(TensorExpression(newterm * ψ)))
             end
         end
     end
-    return eliminate_epsilon(tex)
+    return eliminate_epsilon(TensorExpression(parts))
 end
 
 

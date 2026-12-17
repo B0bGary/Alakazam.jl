@@ -41,7 +41,7 @@ function _star_term(T, tinds::IndexSet)
                                                    if pr[1].index_set == tinds]
     dimension = tinds.range
     p = length(formpairs)
-    dimension - p < 0 && return zero()
+    dimension isa Int && dimension - p < 0 && return zero()
     if length(unique(pos for (_, pos) in formpairs)) > 1
         throw(InvalidDifferentialForm("The " * tinds.name * " slots of this summand sit at " *
             "mixed levels. Raise or lower them to a common level before taking the Hodge star."))
@@ -149,6 +149,7 @@ function ⋆(T::TensorSuperType, index_type::Union{IndexSet,Nothing}=nothing)
         throw(InvalidDifferentialForm("The tensor " * tens2str(T) * " should be totally antisymmetric in its " * tinds.name * " indices."))
     end
     dimension = tinds.range
+    dimension isa Int || throw(InvalidDifferentialForm("forms are built with an ϵ of the set, which needs a whole dimension; " * tinds.name * " has the symbolic dimension " * string(tinds.range)))
     #add logic to raise/lower indices... pop to canonical...
     filtered = [x for x in indices(T) if x[1].index_set == tinds] #only contract with the spacetime indices (incase we have flavour etc)
     p = min(length(filtered), dimension) #form degree (ignoring eg flavour inds)
@@ -338,6 +339,7 @@ function _wedge_core(T1::Tensorial, T2::Tensorial, index_type::Union{IndexSet,No
 
     combinds = _slot_sort(vcat(inds1, inds2))
 
+    tinds.range isa Int || throw(InvalidDifferentialForm("forms are built with an ϵ of the set, which needs a whole dimension; " * tinds.name * " has the symbolic dimension " * string(tinds.range)))
     #the fresh names must dodge the dummies inside either factor, not just the slots
     unused = _spare_indices(tinds, union(_all_indices(T1), _all_indices(T2)), tinds.range)
     p = length(inds1)
@@ -441,10 +443,14 @@ function _form_index_set(pairs, x::Union{Coordinate,Nothing}, index_type::Union{
     isempty(sets) && return x === nothing ? nothing : first(x.index_set)
     #isForm has no coordinate to narrow the candidates with, so it keeps them all
     cands = x === nothing ? sets : IndexSet[S for S in sets if S in x.index_set]
-    #if the coordinate declares none of them, fall back to every set rather than refusing outright
-    isempty(cands) && (cands = sets)
+    # declared over none: a zero-form on the coordinate's set
+    isempty(cands) && return first(x.index_set)
     for S in cands
         S.name == "spacetime" && return S
+    end
+    # sets a coordinate is declared over first
+    for S in cands
+        any(c -> S in c.index_set, values(COORD_REGISTRY)) && return S
     end
     first(cands)
 end
@@ -512,7 +518,7 @@ function exterior_derivative(T::TensorSuperType, x::Coordinate,
     formpairs = [pr for pr in indices(T) if pr[1].index_set == tinds]
     p = length(formpairs)
     pos = p == 0 ? tinds.default_position : formpairs[1][2]
-    p + 1 > tinds.range && return zero()   #no form of degree above the dimension
+    tinds.range isa Int && p + 1 > tinds.range && return zero()   #no form of degree above the dimension
 
     if newidx === nothing
         #every index already in play, dummies included, not just the free slots
@@ -529,17 +535,6 @@ function exterior_derivative(T::TensorSuperType, x::Coordinate,
         out += (-1)^(i - 1) * PartialDerivative(dname, x, slots[i])(Tc)
     end
     out
-end
-
-"""Copy of `T` with its `tinds` slots relabelled from `from` to `to`, in order."""
-function _relabel_slots(T::Tensorial, from, to)
-    ref = Dict{Pair{IndexSuperType,IndexPosition},Pair{IndexSuperType,IndexPosition}}()
-    for (f, t) in zip(from, to)
-        ref[f] = t
-    end
-    Tc = copy(T)
-    set_indices_deep!(Tc, ref)
-    Tc
 end
 
 """Copy of an expression with its slots relabelled, every term at once."""
@@ -576,11 +571,14 @@ function exterior_derivative(T::TensorExpression, x::Coordinate,
     formpairs = sort([pr for pr in free if pr[1].index_set == tinds], by=pr -> name(pr[1]))
     p = length(formpairs)
     pos = p == 0 ? tinds.default_position : formpairs[1][2]
-    p + 1 > tinds.range && return zero()
+    tinds.range isa Int && p + 1 > tinds.range && return zero()
 
     if newidx === nothing
 
         newidx = _spare_indices(tinds, collect_indices!(OrderedSet{IndexSuperType}(), T), 1)[1]
+    else
+        # rename dummies clashing with newidx
+        T = rename_dummies_excluded!(copy(T), (newidx,))
     end
 
     slots = _slot_sort(vcat(Pair{IndexSuperType,IndexPosition}[newidx => pos], formpairs))

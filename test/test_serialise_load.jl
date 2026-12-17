@@ -1,7 +1,9 @@
 @testset "Serialisation Import" begin
     #temp store global stuff
     aa=deepcopy(get_global_values())
+    # what the session declared; nothing is declared traceless here
     for (k, v) in get_global_values()
+        k == "traceless" && continue
         @test !isempty(v)
     end
     # @test !isempty(get_global_values())
@@ -16,6 +18,7 @@
     end
     @test isempty(SET_REGISTRY)
     for (k, v) in aa
+        k == "traceless" && continue
         @test !isempty(v)
     end
     # expr2=load("test_expression_headers")

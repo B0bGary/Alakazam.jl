@@ -83,10 +83,7 @@ end
 +(A::TensorExpression, B::TensorSuperType) = +(B, A)
 function +(A::TensorSuperType, B::TensorExpression)
     isZeroTens(B) && return TensorExpression(A)
-    if !_addable_nonlightcone(A, B)
-        @show A, B
-        throw(FreeIndexMismatch())
-    end
+    _addable_nonlightcone(A, B) || throw(FreeIndexMismatch(A, B))     #the error names both terms
     return TensorExpression(A, B)
 end
 function +(A::SymorNum, B::TensorExpression)
@@ -117,23 +114,15 @@ end
 +(B::TensorExpression, A::TensorTerm) = +(A, B)
 function +(A::TensorTerm, B::TensorExpression)
     isZeroTens(B) && return TensorExpression(A)
-    if _addable_nonlightcone(A, B)
-        return TensorExpression(A, B)
-    else
-        @show A, B
-        throw(FreeIndexMismatch())
-    end
+    _addable_nonlightcone(A, B) || throw(FreeIndexMismatch(A, B))
+    return TensorExpression(A, B)
 end
 
 function +(A::TensorExpression, B::TensorExpression)
     isZeroTens(A) && return B
     isZeroTens(B) && return A
-    if _addable_nonlightcone(A, B)
-       return TensorExpression(A, B)
-    else
-        @show A, B
-        throw(FreeIndexMismatch())
-    end
+    _addable_nonlightcone(A, B) || throw(FreeIndexMismatch(A, B))
+    return TensorExpression(A, B)
 end
 
 """Unchecked addition, only use if certain that these things can be added"""
@@ -167,10 +156,8 @@ end
 *(B::TensorSuperType, N::SymorNum) = TensorExpression(N, copy(B)) #copy so one can reuse in a different expression
 *(B::TensorTerm, N::SymorNum) = TensorExpression(N => B)
 
-"""
-I think one should change this to return a new TEXP
-Implicitly there are grading swaps... one should ensure N is a c-num
-"""
+# I think one should change this to return a new TEXP
+# Implicitly there are grading swaps... one should ensure N is a c-num
 # function *(B::TensorExpression, N::SymorNum)
 
 #     if isZeroTens(B) || isZero(N)
@@ -192,20 +179,12 @@ function *(B::TensorExpression, N::SymorNum)
 end
 *(N::SymorNum, B::TensorExpression) = *(B, convert(SymorNum, N)) #fix for grading....?
 
+# products checked as made, merged once at the end
 function *(T::TensorSuperType, TEx::TensorExpression)
-    new_exp = zero()
-    for sum in summands(TEx)
-        new_exp += sum[1] * (T * sum[2])#should stop overflow?
-    end
-    return (new_exp)
+    return TensorExpression(CoeffPair[sum[1] => T * sum[2] for sum in summands(TEx)])
 end
 function *(TEx::TensorExpression, T::TensorSuperType)
-    new_exp = zero()
-    for sum in summands(TEx)
-        new_exp += sum[1] * (sum[2] * T)#should stop overflow?
-    end
-    return (new_exp)
-    # end
+    return TensorExpression(CoeffPair[sum[1] => sum[2] * T for sum in summands(TEx)])
 end
 
 function *(T::TensorTerm, TEx::TensorExpression)
@@ -230,16 +209,14 @@ function *(T::TensorSuperType, TEx::TensorTerm)
     end
 end
 function *(TEx1::TensorExpression, TEx2::TensorExpression)
-    new_tex = zero()
-    if TEx1 == zero() || TEx2 == zero()
-        return zero()
+    (isZeroTens(TEx1) || isZeroTens(TEx2)) && return zero()
+    s1, s2 = summands(TEx1), summands(TEx2)
+    out = Vector{CoeffPair}(undef, length(s1) * length(s2))
+    k = 0
+    for T in s1, T2 in s2
+        out[k += 1] = CoeffPair(T[1] * T2[1], T[2] * T2[2])
     end
-    for T in summands(TEx1)
-        for T2 in summands(TEx2)
-            new_tex += TensorExpression(T[1] * T2[1] => T[2] * T2[2])
-        end
-    end
-    return (new_tex)
+    return TensorExpression(out)      #merged once, after all the products
 end
 
 function *(T::TensorTerm, T2::TensorTerm)
@@ -254,6 +231,7 @@ end
 Faster mutliplication for bigger expressions
 """
 function _factor_product(xs, init=1)
+    @nospecialize init           #a coefficient of any type (in the signature, with its default, it would be ignored)
     isempty(xs) && return init
     any(x -> x isa TensorExpression && length(summands(x)) != 1 ||
              !(x isa Union{TensorSuperType,TensorTerm,TensorExpression}), xs) && return foldl(*, xs; init=init)
@@ -316,7 +294,9 @@ end
 #### powers
 
 Base.:^(a::TensorSuperType, p::Integer) = begin
-    p < 0 && error("Negative tensor powers not implemented")
+    p < 0 && return _power_fn(a, p)             # a negative power is a function of the base
+    # scalar power, dummies renamed per copy
+    isempty(free_indices(a)) && return _scalar_power(a, p)
     p == 0 && return 1
     p == 1 && return a
     pair = a * op_pos(a)

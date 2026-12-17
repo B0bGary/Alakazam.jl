@@ -268,4 +268,50 @@ end
     L2 = -1//4 * (fd∂(μ, lower, fA(ν, lower)) - fd∂(ν, lower, fA(μ, lower))) *
                  (fd∂(μ, upper, fA(ν, upper)) - fd∂(ν, upper, fA(μ, upper))) + e * fA(μ, lower) * Tensor("J", [μ => upper], x)
     @test same(functional_derivative(L2, fA(ρ, upper)), EL(L2, fA(ρ, upper), PD("∂", x, [τ => upper])))
+    # the derivative EL adds contracts into each summand of ∂L/∂(∂φ), dummies renamed apart
+    fV = i -> Tensor("V", [i], x)
+    L3 = fd∂(μ, lower, fφ) * fd∂(μ, upper, fφ * fV(ν => upper)) * fV(ν => lower)
+    @test same(functional_derivative(L3, fφ), EL(L3, fφ, PD("∂", x, [τ => upper])))
+    # variations with respect to different fields are distinguished
+    let vψ = Tensor("ψ4", x), L4 = fφ * vψ * fφ
+        @test VariationalDerivative(L4, fφ) != VariationalDerivative(L4, vψ)
+        @test !isZeroTens(VariationalDerivative(L4, fφ) - VariationalDerivative(L4, vψ))
+    end
+    # only the field itself is varied: labels and coordinates tell fields apart
+    let
+        cw(l) = Tensor("fd_cw", l => lower, x)
+        cw0 = Tensor("fd_cw", x)
+        Lc = TensorExpression(cw("(1,0)") * cw("(0,1)")) + TensorExpression(cw0 * cw0)
+        @test same(functional_derivative(Lc, cw("(1,0)")), cw("(0,1)"))
+        @test same(functional_derivative(Lc, cw0), 2 * cw0)
+        cxy = Tensor("fd_cw", [x, Coordinate("fd_y2", st)])
+        @test same(functional_derivative(TensorExpression(cw0 * cxy), cw0), cxy)
+        # a derivative of one component is not a variable of another
+        @test same(functional_derivative(TensorExpression(fd∂(μ, lower, cw("(1,0)")) * fd∂(μ, upper, cw("(0,1)"))), cw("(1,0)")),
+                   -1 * fd∂(μ, upper, fd∂(μ, lower, cw("(0,1)"))))
+    end
+    # scalar field under a trace, Tr(φγ^aγ_a) = φTr(γ^aγ_a)
+    let tst = IndexSet("fd_tst", 4, upper, Metric)
+        ta, tb = Index(["fd_ta", "fd_tb"], tst)
+        tx = Coordinate("fd_tx", tst)
+        tφ, tψ = Tensor("fd_tφ", tx), Tensor("fd_tψ", tx)
+        t∂(i, p, T) = PD("∂", T, tx, i => p)
+        tgg(i) = Trace(Gamma(i => upper) * Gamma(i => lower))
+        @test same(functional_derivative(Trace(tφ * Gamma(ta => upper) * Gamma(ta => lower)), tφ), tgg(tb))
+        @test same(functional_derivative(tψ * Trace(tφ * tφ * Gamma(ta => upper) * Gamma(ta => lower)), tφ), 2 * tψ * tφ * tgg(tb))
+        tL = Trace(t∂(ta, lower, tφ) * Gamma(ta => upper) * Gamma(tb => upper)) * t∂(tb, lower, tψ)
+        @test same(functional_derivative(tL, tφ), -1 * Trace(Gamma(ta => upper) * Gamma(tb => upper)) * t∂(ta, lower, t∂(tb, lower, tψ)))
+        # a matrix field under a trace is refused, also under a derivative
+        tM = Alakazam.Matrix("fd_tM")
+        @test_throws ArgumentError functional_derivative(Trace(tM * Gamma(ta => upper) * Gamma(ta => lower)), tM)
+        tMx = Alakazam.Matrix("fd_tMx", tx)
+        @test_throws ArgumentError functional_derivative(Trace(t∂(ta, lower, tMx) * t∂(ta, upper, tMx)), tMx)
+        # scalar under a trace inside a derivative, Tr(∂_a(φγ^a)γ^b)A_b
+        tA(i) = Tensor("fd_tA", [i => lower], tx)
+        @test same(functional_derivative(Trace(t∂(ta, lower, tφ * Gamma(ta => upper)) * Gamma(tb => upper)) * tA(tb), tφ),
+                   -1 * Trace(Gamma(ta => upper) * Gamma(tb => upper)) * t∂(ta, lower, tA(tb)))
+        # chain rule with ∂φ as the variable: δ[∂_a(e^φ)∂^a(e^φ)]/δφ
+        @test same(functional_derivative(t∂(ta, lower, Base.exp(tφ)) * t∂(ta, upper, Base.exp(tφ)), tφ),
+                   -2 * Base.exp(tφ) * Base.exp(tφ) * (t∂(ta, lower, tφ) * t∂(ta, upper, tφ) + t∂(ta, lower, t∂(ta, upper, tφ))))
+    end
 end

@@ -60,7 +60,7 @@ data(T::OperatorSuperType) = T.data
 """Return the name String of a tensor."""
 name(T::TensorDataSuperType)= T.name
 """Return the name String of a tensor."""
-name(T::TensorSuperType)=name(data(T))
+name(T::TensorSuperType)=name(data(T))::String
 
 """
 A name as printed. For display the leading marks go behind the letter they decorate, innermost first.
@@ -287,9 +287,6 @@ function free_indices(T::Number)
     return Vector{Pair{IndexTypes,IndexPosition}}()
 end
 
-"""
-Gets the set of free indices, without upper/lower positions, attached to an expression.
-"""
 # function free_indices_nopos(T::Tensorial)
 #     out = IndexTypes[]
 #     for d in free_indices(T)
@@ -297,6 +294,9 @@ Gets the set of free indices, without upper/lower positions, attached to an expr
 #     end
 #     return out
 # end
+"""
+Gets the set of free indices, without upper/lower positions, attached to an expression.
+"""
 function free_indices_nopos(T::Tensorial, dp::Vector)#shortcut version
     out = IndexTypes[]
     for (idx, pos) in indices(T)
@@ -751,12 +751,23 @@ isTensor(T::TensorSuperType) = T
 # end
 
 #1.12
-isZero(x::Number) = iszero(x)
-function isZero(x)
+"""
+    isZero(c, formed=false)
+
+Whether the coefficient `c` is zero. `formed`: `c` is a fresh sum, compared by `coeff_equal` where
+SymbolicUtils leaves quotients uncancelled (4(b / 2) - 2b).
+"""
+isZero(x::Number, formed::Bool=false) = x isa Symbolics.Num ? isZero(Symbolics.unwrap(x), formed) :
+                    x isa Complex{Symbolics.Num} ? isZero(real(x), formed) && isZero(imag(x), formed) : iszero(x)
+function isZero(x, formed::Bool=false)
     x isa SymorNum || return false
     SymbolicUtils.isconst(x) && return iszero(SymbolicUtils.unwrap_const(x))
+    formed && SymbolicUtils.isadd(x) && any(_uncancelled, SymbolicUtils.arguments(x)) && return coeff_equal(x, 0)
     return false
 end
+# a term SymbolicUtils won't cancel: a quotient, or a product with a sum or quotient
+_uncancelled(a) = SymbolicUtils.isdiv(a) ||
+                  (SymbolicUtils.ismul(a) && any(x -> SymbolicUtils.isadd(x) || SymbolicUtils.isdiv(x), SymbolicUtils.arguments(a)))
 
 function _same_coords(a::Vector{Coordinate}, b::Vector{Coordinate})
     length(a) == length(b) || return false

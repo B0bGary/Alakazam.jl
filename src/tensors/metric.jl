@@ -18,7 +18,7 @@ mutable struct Metric <: SymMetricSuperType
             throw(ArgumentError("Metric indices must have the same level!"))
         end
         t = _add_tableau(t, generate_symmetric_tableau(tinds))
-        return new(t, tinds)
+        return _register!(new(t, tinds))
     end
     # function Metric(name::String, indices::Vector{Pair{I,IndexPosition}}=Vector{Pair{IndexSuperType,IndexPosition}}(), signature=nothing) where {I<:IndexSuperType}
     #     if length(indices) != 2
@@ -59,13 +59,16 @@ mutable struct EpsilonTensor <: EpsilonTensorSuperType
             throw(InvalidEpsilonIndices(i, "all indices must belong to the same index set"))
         elseif length(unique(pos for (idx, pos) in i)) != 1
             throw(InvalidEpsilonIndices(i, "all indices must be in the same position (all raised or all lowered)"))
+        elseif !(i[1][1].index_set.range isa Int)
+            throw(InvalidEpsilonIndices(i, "an epsilon tensor needs a set of a whole dimension; " *
+                "'$(i[1][1].index_set.name)' has the symbolic dimension $(i[1][1].index_set.range)"))
         elseif length(i) != i[1][1].index_set.range
             throw(InvalidEpsilonIndices(i,
                 "an epsilon tensor on index set '$(i[1][1].index_set.name)' requires " *
                 "$(i[1][1].index_set.range) indices (the dimension of the set) in order to be a top (volume) form - got $(length(i)) indices."))
         end
         t = _add_tableau(t, generate_antisymmetric_tableau(tinds))
-        return new(t, tinds)
+        return _register!(new(t, tinds))
     end
 end
 
@@ -87,7 +90,7 @@ mutable struct SymplecticForm <: EpsilonTensorSuperType
             throw(InvalidEpsilonIndices(i, "a sympletic form requires an even number of indices, got $(length(i))."))
         end
         t = _add_tableau(t, generate_antisymmetric_tableau(tinds))
-        return new(t, tinds)
+        return _register!(new(t, tinds))
     end
 end
 
@@ -106,7 +109,7 @@ mutable struct KroneckerDelta <: KroneckerSuperType
         end
         t = _add_tableau(t, generate_symmetric_tableau(tinds))
 
-        return new(t, tinds)
+        return _register!(new(t, tinds))
     end
 end
 
@@ -133,21 +136,30 @@ function generate_metric(id1::Pair{I1,IndexPosition}, id2::Pair{I2,IndexPosition
     if id1[1].index_set.metric_type===nothing
         metric=nothing
     elseif id1[1].index_set.metric_type <: SymMetricSuperType
-        if !isempty(fo) #varies, so must never be mistaken for a constant η or δ
-            metric = id1[1].index_set.metric_type("g", [id1, id2], fo)
-        elseif id1[1].index_set.signature[1] == 0 #euclidean signature
-            metric = id1[1].index_set.metric_type("δ", [id1, id2])
-        else
-            metric = id1[1].index_set.metric_type("η", [id1, id2])
-        end
+        nm = _sym_metric_name(id1[1].index_set, fo)
+        metric = isempty(fo) ? id1[1].index_set.metric_type(nm, [id1, id2]) : id1[1].index_set.metric_type(nm, [id1, id2], fo)
     elseif id1[1].index_set.metric_type <: AntisymMetricSuperType ### should be careful about which inds to pop... should perhaps check grading etc!!!
-        metric = id1[1].index_set.metric_type([id1, id2], fo)
+        metric = _antisym_form(id1[1].index_set.metric_type, [id1, id2], fo)
     else #if hermitian etc, need to be more careful, maybe don't want to pop
         metric = nothing
     end
     return metric
 end
 
+
+# name of S's symmetric metric: g if it varies, δ if Euclidean, else η
+_sym_metric_name(S::IndexSet, fo) = !isempty(fo) ? "g" : S.signature[1] == 0 ? "δ" : "η"
+
+"""
+An antisymmetric form of type `T`; a user's form must be a mutable struct.
+"""
+_antisym_form(T::Type{<:EpsilonTensorSuperType}, inds, fo) = T(inds, fo)
+function _antisym_form(T::Type, inds, fo)
+    ismutabletype(T) || throw(ArgumentError("the form $(nameof(T)) has its indices changed in place as they " *
+        "are raised and lowered: declare it a mutable struct"))
+    (t, tinds) = build_tensor(string(nameof(T)), inds, fo)
+    return T(_add_tableau(t, generate_antisymmetric_tableau(tinds)), tinds)
+end
 
 """
 Whether indices of `S` can be raised and lowered: exactly when `generate_metric` builds a metric for it.
@@ -158,9 +170,102 @@ _can_raise_lower(S::IndexSet) = S.metric_type !== nothing &&
     (S.metric_type <: SymMetricSuperType || S.metric_type <: AntisymMetricSuperType)
 
 """
-The metric on two indices, for a caller that asked for one by name.
+Sign of swapping which end of a pair of `S` is raised: 1 symmetric, -1 antisymmetric, 0 no metric.
+"""
+_pair_flip_sign(S::IndexSet) = _can_raise_lower(S) ? (S.metric_type <: AntisymMetricSuperType ? -1 : 1) : 0
+
+"""
+Can a δ (one up, one down) or a metric or ϵ (one level) hold `inds`?
+"""
+_levels_ok(t::TensorSuperType, inds) =
+    t isa KroneckerSuperType ? (length(inds) != 2 || inds[1][2] != inds[2][2]) : all(p -> p[2] == inds[1][2], inds)
+_levels_error(::KroneckerSuperType, inds) = InvalidKroneckerIndices(inds)
+_levels_error(::SymMetricSuperType, inds) = ArgumentError("Metric indices must have the same level! Got $inds")
+_levels_error(::AntisymMetricSuperType, inds) =
+    InvalidEpsilonIndices(inds, "all indices must be in the same position (all raised or all lowered)")
+
+"""
+Sign the δ or form `t` picks up when its slots move to the levels of `inds`.
+"""
+function _form_relevel_sign(t::TensorSuperType, inds)
+    old = indices(t)
+    a, b = inds[1][1], inds[2][1]
+    λ = antisym_contraction(generate_metric(a => lower, b => lower), 2)
+    μ = antisym_contraction(generate_metric(a => upper, b => upper), 2)
+    G = [0 1; -1 0]
+    L = λ * G                       # X_a = L_{ab} X^b
+    R = λ * [0 -1; 1 0]             # its inverse, X^a = R^{ab} X_b
+    holds(p, q) = p == q ? (p == lower ? G : μ * R) : [1 0; 0 1]   # the object at levels p, q: G lowered, μR raised, δ mixed
+    X = holds(old[1][2], old[2][2])
+    for k in 1:2
+        old[k][2] == inds[k][2] && continue
+        Mk = old[k][2] == upper ? L : R
+        X = k == 1 ? Mk * X : X * permutedims(Mk)
+    end
+    Y = holds(inds[1][2], inds[2][2])
+    return X == Y ? 1 : -1
+end
+
+"""
+The s of a form held at mixed levels, which is s δ; 0 for anything else.
+"""
+function _mixed_form_sign(t)
+    t isa AntisymMetricSuperType || return 0
+    inds = indices(t)
+    (length(inds) == 2 && inds[1][2] != inds[2][2]) || return 0
+    mt = inds[1][1].index_set.metric_type
+    (mt !== nothing && t isa mt) || return 0
+    return _form_relevel_sign(generate_metric(inds[1][1] => lower, inds[2][1] => lower), inds)
+end
+
+"""
+The metric moving `p` to the other level: (λ, g, slot), X_a = λ g_{ay}X^y.
+"""
+function _level_bridge(p::Pair, claimed::Vector{IndexTypes})
+    y = _fresh_index(p[1].index_set, claimed)
+    push!(claimed, y)
+    g = generate_metric(p, y => p[2])
+    λ = g isa AntisymMetricSuperType ? antisym_contraction(g, 2) : 1
+    return (λ, g, y => op_pos(p[2]))
+end
+
+"""
+A δ, metric or ϵ rewritten with its slots at `inds`, equal in value.
+"""
+function _relevel(t::TensorSuperType, inds, claimed::Vector{IndexTypes})
+    inds = convert(Vector{IndexPair}, inds)
+    old = indices(t)
+    moved = [k for k in eachindex(inds) if inds[k][2] != old[k][2]]
+    isempty(moved) && return set_indices_deep!(copy(t), inds)
+    S = inds[1][1].index_set
+    _can_raise_lower(S) || throw(_levels_error(t, inds))
+    anti = S.metric_type <: AntisymMetricSuperType
+    if t isa KroneckerSuperType || (t isa S.metric_type && length(inds) == 2)     # a δ or the set's own metric
+        sign = anti ? _form_relevel_sign(t, inds) : 1
+        length(moved) == 2 && return sign * set_indices_deep!(copy(t), inds)
+        t isa KroneckerSuperType && return sign * generate_metric(inds[1], inds[2])
+        return sign * (inds[1][1] == inds[2][1] ? S.range : KroneckerDelta(inds))     # δ^a_a is the dimension
+    end
+    !anti && length(moved) == length(inds) && return set_indices_deep!(copy(t), inds)
+    slots = copy(inds)
+    mets = TensorSuperType[]
+    λ = 1
+    for k in moved
+        (s, g, slot) = _level_bridge(inds[k], claimed)
+        λ *= s
+        push!(mets, g)
+        slots[k] = slot
+    end
+    out = TensorTerm(mets) * set_indices_deep!(copy(t), slots)
+    return λ == 1 ? out : λ * out
+end
+
+"""
+The metric on two indices, asked for by name; at mixed levels ±δ, as `_relevel` reads it.
 """
 function _metric_or_error(id1, id2)
+    id1[2] != id2[2] && _can_raise_lower(id1[1].index_set) &&
+        return _relevel(generate_metric(id1[1] => lower, id2[1] => lower), [id1, id2], IndexTypes[])
     m = generate_metric(id1, id2)
     m === nothing || return m
     S = id1[1].index_set
@@ -174,14 +279,33 @@ end
 
 """"Pop" metrics off all tensors, putting indices in default position and returning the popped metric as a prefactor. This is used to put tensors in a canonical form for simplification and comparison.
 """
-function pop_metric(TEx::TensorExpression)
-    out = CoeffPair[]
-    sizehint!(out, length(summands(TEx)))
-    for summand in summands(TEx)
+pop_metric(TEx::TensorExpression) = _pop_metric_sum(TEx, true)
+
+# a term of plain tensors: no operator, matrix, δ, metric or ϵ
+_plain_term(tt::TensorTerm) = !any(t -> t isa OperatorSuperType || t isa MatrixSuperType || _keeps_levels(t), terms(tt))
+
+# pop_metric over a sum; plain=false skips plain terms (collect_terms reads either level)
+function _pop_metric_sum(TEx::TensorExpression, plain::Bool)
+    s = summands(TEx)
+    # per term, threaded: itself if nothing to pop, nothing if it vanishes
+    parts = _tmap(s) do summand
+        (plain || !_plain_term(summand[2])) || return summand[2]
         p = pop_metric(summand[2])
-        _popped_zero(p) && continue
-        append!(out, summands(TensorExpression(summand[1] * p)))
+        p === summand[2] && return p
+        _popped_zero(p) && return nothing
+        return summands(TensorExpression(summand[1] * p))
     end
+    out = CoeffPair[]
+    sizehint!(out, length(s))
+    changed = false
+    for k in eachindex(s)
+        p = parts[k]
+        # a term with nothing to pop is kept as it is
+        p === s[k][2] && (push!(out, s[k]); continue)
+        changed = true
+        p === nothing || append!(out, p)
+    end
+    changed || return TEx
     isempty(out) && return zero()
     return TensorExpression(out)            #refresh
 end
@@ -199,14 +323,10 @@ function pop_metric(tt::TensorTerm)
         _popped_zero(p) && return zero()       #vanishing factor
         popped[k] = p
     end
+    all(k -> popped[k] === ts[k], eachindex(ts)) && return tt
     return update_indices!(_factor_product(popped))
 end
 
-"""
-"Pop" metrics off a tensors, putting indices in default position and returning the popped metric as a prefactor. This is used to put tensors in a canonical form for simplification and comparison.
-Currenltly, non-spacetime indices and raised and lowers with eps tensors, which is not necessarily what we want in the long run, but should work for now. 
-This is because we have SU(2) flavour in mind. Need to decide the best way of implementing group metrics.
-"""
 # function pop_metric(T::TensorSuperType, orig_exp::Union{TensorExpression,TensorTerm,Nothing}=nothing, running_term::Union{TensorExpression,TensorTerm,Nothing}=nothing)# makes all indices on the object go to the default position according to the index set
 #     if T isa AntisymMetricSuperType || T isa SymMetricSuperType || T isa OperatorSuperType ||T isa KroneckerSuperType
 #         return T
@@ -269,6 +389,11 @@ This is because we have SU(2) flavour in mind. Need to decide the best way of im
 #     return tensor * T
 # end
 
+"""
+"Pop" metrics off a tensors, putting indices in default position and returning the popped metric as a prefactor. This is used to put tensors in a canonical form for simplification and comparison.
+Currenltly, non-spacetime indices and raised and lowers with eps tensors, which is not necessarily what we want in the long run, but should work for now. 
+This is because we have SU(2) flavour in mind. Need to decide the best way of implementing group metrics.
+"""
 function pop_metric(T::TensorSuperType,
     orig_exp::Union{TensorExpression,TensorTerm,Nothing}=nothing,
     running_term::Union{TensorExpression,TensorTerm,Nothing}=nothing)
@@ -297,11 +422,11 @@ function _pop_metric(T::TensorSuperType, claimed::Vector{IndexTypes}, target=not
     # skip types
     (T isa AntisymMetricSuperType || T isa SymMetricSuperType ||
      (T isa OperatorSuperType && target === nothing) || T isa KroneckerSuperType) && return T
-    #remove vanishing terms
-    target === nothing && _trace_vanishes(T, indices(T)) && return zero()
+    # drop vanishing terms, incl. an operator's trace over its own slots
+    _trace_vanishes(T, indices(T)) && return zero()
     target === nothing && (target = S -> S.default_position)
     # need popping?
-    inds = T isa OperatorSuperType ? op_indices(T) : indices(T)
+    inds = _own_slots(T)
     needs = false
     @inbounds for p in inds
         iset = p[1].index_set          # one load; islightcone and default_position both live here
@@ -323,6 +448,8 @@ function _pop_metric(T::TensorSuperType, claimed::Vector{IndexTypes}, target=not
         push!(claimed, use_this)
         metric = generate_metric(index, dummy)
         metric === nothing && continue
+        # sign of the form's second slot, so contracting back undoes the pop
+        metric isa AntisymMetricSuperType && (tensor = antisym_contraction(metric, 2) * tensor)
         tensor = tensor * metric
         rep[index] = dummy[1] => target(iset)
     end
@@ -369,8 +496,10 @@ function _pop_metric(O::DerivativeSuperType, claimed::Vector{IndexTypes})
                 continue
             end
             popped = true
-            #a nested derivative's result carries whatever it let out; those may go further still
-            for g in terms(isTensorTerm(p))
+            # metrics popped from f may move out past O; the sign stays with the operand
+            (cp, tp) = only(summands(TensorExpression(p)))
+            c *= cp
+            for g in terms(tp)
                 _is_popped_metric(g) && commutes_with_metric(O, g) ? push!(outside, g) : push!(inside, g)
             end
         end
@@ -394,7 +523,7 @@ metrics popped where it stands and none leave the derivative.
 function _pop_metric_per_summand(O::DerivativeSuperType, claimed::Vector{IndexTypes})
     n = length(claimed)
     taken = IndexTypes[]
-    new_operand = zero()
+    parts = CoeffPair[]
     dropped = false
     for (c, tt) in summands(operand(O))
         #a dummy is private to its summand, so every summand may reuse the same fresh names
@@ -410,11 +539,12 @@ function _pop_metric_per_summand(O::DerivativeSuperType, claimed::Vector{IndexTy
             dropped = true
             continue
         end
-        new_operand += c * _factor_product(popped)
+        append!(parts, summands(TensorExpression(c * _factor_product(popped))))
         for i in @view trial[(n + 1):end]
             i in taken || push!(taken, i)
         end
     end
+    new_operand = TensorExpression(parts)
     dropped && isZeroTens(new_operand) && return zero()
     isempty(taken) && !dropped && return O
     append!(claimed, taken)
@@ -442,39 +572,45 @@ signature(metric::MetricSuperType) = indices(metric)[1][1].index_set.signature
 """Returns whether index in slot is upper or lower"""
 met_pos(metric::MetricSuperType, slot::Int) = indices(metric)[slot][2].position
 
-""""
+"""
 Trivial contraction. Add nested operator version.
 """
 contract_metrics(T::TensorSuperType) = T
 
-""""
-Contract all metrics of a particular type in an expression, whereever possible.
-"""
 # function contract_metrics(T::TensorTerm, typ::Type=Metric)
 #     contract_metrics(1 * T, typ)
 # end
+"""
+Contract all metrics of a particular type in an expression, whereever possible.
+"""
 function contract_metrics(T::TensorTerm, typ::Type=Metric)
-    T = _contract_in_operands(T, typ)
-    T === nothing && return zero()
+    r = _contract_in_operands(T, typ)
+    r === nothing && return zero()
+    (c, T) = r
     (sign, factor, extra_deltas, newterm) = _contract_metrics_term(T, typ)
-    return sign * factor * (extra_deltas * newterm)
+    return (c * sign) * factor * (extra_deltas * newterm)
 end
 
 """
-The term with the metrics inside each operator's operand contracted, recursively. An operator whose
-operand has nothing to contract is kept as it is, and so is the term if none has. `nothing` when an
-operand contracts to zero, since the term then vanishes.
+Contract metrics inside operands, innermost first: `(c, term)`, or `nothing` if it vanishes.
 """
 function _contract_in_operands(tt::TensorTerm, typ::Type)
     ts = terms(tt)
-    any(t -> t isa OperatorSuperType, ts) || return tt
+    any(t -> t isa OperatorSuperType, ts) || return (1, tt)
     changed = false
-    newts = Vector{TensorSuperType}(undef, length(ts))
-    for (k, t) in enumerate(ts)
+    c = 1
+    newts = TensorSuperType[]
+    for t in ts
         if t isa OperatorSuperType && !isZeroTens(operand(t))
             op = operand(t)
             newop = contract_metrics(op, typ)
-            isZeroTens(newop) && return nothing
+            if isZeroTens(newop)
+                v = _at_zero_operand(t)
+                isZero(v) && return nothing
+                c *= v
+                changed = true
+                continue
+            end
             if newop !== op
                 #as applying the operator does: set_operand! also refreshes the cached indices
                 t = copy(t)
@@ -482,15 +618,12 @@ function _contract_in_operands(tt::TensorTerm, typ::Type)
                 changed = true
             end
         end
-        newts[k] = t
+        push!(newts, t)
     end
-    return changed ? TensorTerm(newts) : tt
+    return changed ? (c, TensorTerm(newts)) : (1, tt)
 end
 
 
-""""
-Contract all metrics of a particular type in an expression, whereever possible.
-"""
 # function contract_metrics(T::TensorExpression, typ::Type=Metric)
 #     found = false
 #     for s in summands(T), t in terms(s[2])
@@ -666,17 +799,22 @@ Contract all metrics of a particular type in an expression, whereever possible.
 #     end
 #     return resultout
 # end
+"""
+Contract all metrics of a particular type in an expression, whereever possible.
+"""
 function contract_metrics(T::TensorExpression, typ::Type=Metric)
     s = summands(T)
     isempty(s) && return T
+    # nothing of this type anywhere, operands included
+    _holds(T, typ) || return T
 
     # inside operands first, innermost first: a metric left inside a derivative, as popping does
     # where it cannot pass, contracts there, ∇_a(g^{ab}∇_b u) = ∇_a∇^a u
     if any(p -> any(t -> t isa OperatorSuperType, terms(p[2])), s)
-        newtts = [_contract_in_operands(tt, typ) for (_, tt) in s]
+        rs = _tmap(p -> _contract_in_operands(p[2], typ), s)
         #rebuilt only if something changed: the caller tells an untouched operand by identity
-        if any(k -> newtts[k] !== s[k][2], eachindex(s))
-            kept = CoeffPair[CoeffPair(s[k][1], newtts[k]) for k in eachindex(s) if newtts[k] !== nothing]
+        if any(k -> rs[k] === nothing || rs[k][2] !== s[k][2], eachindex(s))
+            kept = CoeffPair[CoeffPair(rs[k][1] * s[k][1], rs[k][2]) for k in eachindex(s) if rs[k] !== nothing]
             isempty(kept) && return zero()
             T = TensorExpression(kept)
             s = summands(T)
@@ -702,17 +840,19 @@ function contract_metrics(T::TensorExpression, typ::Type=Metric)
     #     (sign, factor, extra_deltas, newterm) = _contract_metrics_term(tterm, typ)
     #     resultout =resultout ⨥ coef * sign * factor * (extra_deltas * newterm)
     # end
+    # per term, threaded: nothing if it holds no `typ`
+    parts = _tmap(s) do summand
+        coef, tterm = summand
+        any(t -> t isa typ, terms(tterm)) || return nothing
+        (sign, factor, extra_deltas, newterm) = _contract_metrics_term(tterm, typ)
+        return coef * sign * factor * (extra_deltas * newterm)
+    end
     out = CoeffPair[]
     sizehint!(out, length(s))
     @inbounds for k in eachindex(s)
-        coef, tterm = s[k]
+        contribution = parts[k]
         #a term with nothing to contract is kept as it is, rather than rebuilt around a sign and factor of 1
-        if !any(t -> t isa typ, terms(tterm))
-            push!(out, s[k])
-            continue
-        end
-        (sign, factor, extra_deltas, newterm) = _contract_metrics_term(tterm, typ)
-        contribution = coef * sign * factor * (extra_deltas * newterm)
+        contribution === nothing && (push!(out, s[k]); continue)
         isZeroTens(contribution) && continue
         append!(out, summands(contribution))
     end
@@ -730,11 +870,15 @@ function _contract_into_operand!(tens, metric, rie, scope)
     t === nothing && return _contract_into_sum!(tens, metric, rie, scope)
     sign = 1
     if t isa OperatorSuperType
-        opinds = op_indices(t)
+        # a bracket's indices are its first argument's too: edit a copy, then set both
+        bracket = t isa LieBracketSuperType
+        opinds = bracket ? copy(op_indices(t)) : op_indices(t)
         for k in eachindex(opinds)
             (flag, sgn) = contraction_replacement!(opinds, k, metric, rie)
             sign *= sgn
-            flag && return (true, sign)
+            flag || continue
+            bracket && set_op_indices!(t, opinds)
+            return (true, sign)
         end
         #into the operand only past a derivative the metric passes: g^{ab}∂_c(A_b) is ∂_c(A^a) only if ∂_c g = 0. 
         (t isa DerivativeSuperType && commutes_with_metric(t, metric)) || return (false, sign)
@@ -814,6 +958,20 @@ function _contract_metrics_term(T::TensorTerm, typ::Type)
     factor = 1
     extra_deltas = 1
     to_remove = Set{Int}()
+    # the set's form at mixed levels is s δ (so traces agree); its δ joins after the forms reduce
+    held = nothing
+    k = 1
+    while k <= length(metrics)
+        s = _mixed_form_sign(metrics[k])
+        if s == 0
+            k += 1
+            continue
+        end
+        sign *= s
+        held === nothing && (held = TensorSuperType[])
+        push!(held, KroneckerDelta(indices(metrics[k])))
+        deleteat!(metrics, k)
+    end
 
     i = 1
     while i <= length(metrics)
@@ -825,7 +983,7 @@ function _contract_metrics_term(T::TensorTerm, typ::Type)
             end
             metric = metrics[i]
             tens = metrics[j]
-            if metric isa EpsilonTensorSuperType
+            if metric isa AntisymMetricSuperType
                 (elim, fct, ed) = reduce_epsilon(metric, tens)
                 factor *= fct;
                 extra_deltas *= ed
@@ -870,6 +1028,7 @@ function _contract_metrics_term(T::TensorTerm, typ::Type)
         end
         resize!(metrics, keep)
     end
+    held === nothing || append!(metrics, held)
 
     for metric in metrics
         rie = is_riemann_metric(metric)
@@ -878,15 +1037,17 @@ function _contract_metrics_term(T::TensorTerm, typ::Type)
 
         if metric isa KroneckerSuperType
             if isLightcone(index1)
+                # a lightcone δ is 1 or 0; carry on
                 factor *= (index1 == index2) ? 1 : 0
-                flag = true
-                break
+                continue
             elseif index1 == index2
                 factor *= index1.index_set.range
                 flag = true
             end
-        elseif metric isa EpsilonTensorSuperType
-            if length(indices(metric)) > 2
+        elseif metric isa AntisymMetricSuperType
+            # only the set's own antisymmetric metric raises and lowers; other ϵ stay tensors
+            mt = index1.index_set.metric_type
+            if length(indices(metric)) > 2 || mt === nothing || !(mt <: AntisymMetricSuperType)
                 push!(uncontr_mets, metric)
                 continue
             end
@@ -903,8 +1064,15 @@ function _contract_metrics_term(T::TensorTerm, typ::Type)
         for jt in eachindex(non_metrics)
             tens = non_metrics[jt]
             flag && break
+            # a symmetric metric with both its indices on one ϵ makes the term vanish
+            if metric isa SymMetricSuperType && tens isa AntisymMetricSuperType && !isLightcone(index1) &&
+               any(p -> p[1] == index1, indices(tens)) && any(p -> p[1] == index2, indices(tens))
+                factor *= 0
+                flag = true
+                break
+            end
             #Do not let a metric raise or lower an epsilon's or a delta's indices, only a delta renames them.
-            metric isa MetricSuperType && (tens isa KroneckerSuperType || tens isa EpsilonTensorSuperType) && continue
+            metric isa MetricSuperType && (tens isa KroneckerSuperType || tens isa AntisymMetricSuperType) && continue
             slot = findfirst(p -> p[1] == index1 || p[1] == index2, indices(tens))
             slot === nothing && continue
             tens = copy_owned(tens)
@@ -1037,12 +1205,12 @@ end
 ##############################################################################################################################
 ##############################################################################################################################
 
-""""
+"""
 Eliminate Kronecker deltas by contracting indices or taking traces.
 """
 eliminate_kronecker(T::Tensorial) = eliminate_kronecker(TensorExpression(T))
 
-""""
+"""
 Eliminate Kronecker deltas by contracting indices or taking traces.
 """
 eliminate_kronecker(T::TensorExpression) = contract_metrics(T, KroneckerSuperType)
@@ -1053,7 +1221,8 @@ function reduce_kronecker(metric::KroneckerSuperType, tens::KroneckerSuperType)
     eliminated = false
     if free_indices_nopos(metric) == free_indices_nopos(tens)
         factor *= indices(metric)[1][1].index_set.range
-        isempty(free_indices_ordered(metric)) && (factor *= indices(metric)[1][1].index_set.range)
+        # two traces, each the dimension of its own set
+        isempty(free_indices_ordered(metric)) && (factor *= indices(tens)[1][1].index_set.range)
         eliminated = true
     elseif !isempty(intersect(free_indices_nopos(metric), free_indices_nopos(tens)))
         #shared index, turn to a kronecker via contraction
@@ -1088,15 +1257,15 @@ end
 ### Eps Tensor
 ##############################################################################################################################
 
-""""
+"""
 Eliminate the Levi-Civita epsilon tensor by contracting indices or taking traces.
 """
 eliminate_epsilon(T::TensorTerm) = eliminate_epsilon(TensorExpression(T))
 
-""""
+"""
 Eliminate the Levi-Civita epsilon tensor by contracting indices or taking traces.
 """
-eliminate_epsilon(T::TensorExpression) = eliminate_kronecker(contract_metrics(T, EpsilonTensorSuperType))
+eliminate_epsilon(T::TensorExpression) = eliminate_kronecker(contract_metrics(T, AntisymMetricSuperType))
 
 """
 Contract a pair of epsilons, expanding only over the slots that are actually free.
@@ -1106,16 +1275,17 @@ Contract a pair of epsilons, expanding only over the slots that are actually fre
 A pair sharing k indices therefore needs a sum over (n-k)! permutations with k! in front,
 not over all n!.
 """
-function reduce_epsilon(tens::EpsilonTensorSuperType, metric::EpsilonTensorSuperType)
+function reduce_epsilon(tens::AntisymMetricSuperType, metric::AntisymMetricSuperType)
     # @show tens,metric
     inds_t = indices(tens)
     inds_m = indices(metric)
     n = length(inds_m)
     n != length(inds_t) && return (false, 1, 1)
     inds_t[1][1].index_set != inds_m[1][1].index_set && return (false, 1, 1)
-   
-    if n != inds_m[1][1].index_set.range
-        n == 2 || return (false, 1, 1)      # higher-rank non-volume forms: leave alone
+    S = inds_m[1][1].index_set
+
+    if n == 2 && S.metric_type !== nothing && S.metric_type <: AntisymMetricSuperType
+        # two of the set's forms sharing an index contract to a δ
         slot_t = findfirst(r -> any(q -> q[1] == r[1], inds_m), inds_t)
         slot_t === nothing && return (false, 1, 1)
         shared = inds_t[slot_t][1]
@@ -1125,11 +1295,12 @@ function reduce_epsilon(tens::EpsilonTensorSuperType, metric::EpsilonTensorSuper
         free_t = inds_t[3-slot_t]
         free_m = inds_m[3-slot_m]
         free_t[2] == free_m[2] && return (false, 1, 1)
-        sgn = (slot_t == slot_m) ? -1 : 1
+        sgn = antisym_contraction(metric, slot_m) * antisym_contraction(tens, 3 - slot_t)
         return (true, sgn,
                 TensorExpression(KroneckerDelta([free_t[1] => free_t[2],
                                                  free_m[1] => free_m[2]])))
     end
+    isequal(n, S.range) || return (false, 1, 1)      # higher-rank non-volume forms: leave alone
 
     shared_t = Int[]
     shared_m = Int[]
@@ -1144,14 +1315,15 @@ function reduce_epsilon(tens::EpsilonTensorSuperType, metric::EpsilonTensorSuper
     free_m = Int[i for i in 1:n if !(i in shared_m)]
     k = length(shared_t)
     #Writing each epsilon with its shared slots last costs the sign of that reordering.
-    presign = perm_sign(vcat(free_t, shared_t)) * perm_sign(vcat(free_m, shared_m))
+    presign = permutation_sign(vcat(free_t, shared_t)) * permutation_sign(vcat(free_m, shared_m))
 
     extra_deltas = zero()
     if k == n
         extra_deltas += 1
     else
+        perms = CoeffPair[]                  #one product of deltas per permutation
         for σ in permutations(1:(n - k))
-            sgn = perm_sign(σ)
+            sgn = permutation_sign(σ)
             deltas = TensorSuperType[]
             for l in 1:(n - k)
                 r_t = inds_t[free_t[σ[l]]]
@@ -1176,8 +1348,9 @@ function reduce_epsilon(tens::EpsilonTensorSuperType, metric::EpsilonTensorSuper
                     push!(deltas, KroneckerDelta([r_t[1] => r_t[2], r_m[1] => r_m[2]]))
                 end
             end
-            extra_deltas += sgn * TensorTerm(deltas)
+            push!(perms, CoeffPair(sgn, TensorTerm(deltas)))
         end
+        extra_deltas = TensorExpression(perms)
     end
     #det of the metric.
     mt = inds_t[1][1].index_set.metric_type

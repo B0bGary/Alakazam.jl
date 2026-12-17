@@ -52,8 +52,9 @@ function set_operand_deep!(O::TensorExpression, oprd::Tensorial)
                 if term isa OperatorSuperType
                     if operand(term) == zero()
                         set_operand!(term, oprd)
-                    else
-                        set_operand_deep!(term, oprd)
+                    elseif _awaits_operand(operand(term))
+                        # an operator on a coefficient stays; one waiting inside is filled in a copy
+                        set_operand!(term, set_operand_deep!(copy(operand(term)), oprd))
                     end
                 end
                 n += length(indices(term))
@@ -65,6 +66,9 @@ function set_operand_deep!(O::TensorExpression, oprd::Tensorial)
     update_functionof!(O)
     return O
 end
+
+# does an operator in E wait for an operand?
+_awaits_operand(E::TensorExpression) = _holds(E, t -> t isa OperatorSuperType && operand(t) == zero())
 
 function update_functionof!(O::OperatorSuperType)
     a = op_function_of(O)
@@ -192,7 +196,7 @@ function factor_coef(O::OperatorSuperType)
     return (coefin, O)
 end
 
-function *(N::SymorNum, O::OperatorSuperType)
+function *(N::SymorNum, O::OperatorSuperType)::TensorExpression
     (coefin, O)=factor_coef(O)
     TensorExpression(N*coefin, O)
 end
@@ -207,7 +211,7 @@ end
 # printing and display
 
 """The operator's name as LaTeX. Specialised where the name is a word rather than a symbol."""
-_latex_op_name(T::OperatorSuperType) = uni_to_TeX(name(T))
+_latex_op_name(T::OperatorSuperType) = _latex_name(name(T))
 
 function to_latex(T::OperatorSuperType)
     #the same spacer groups as a tensor's indices: collecting the uppers and lowers into one group
@@ -219,7 +223,7 @@ function to_latex(T::OperatorSuperType)
     return Base.replace(out * " ", "\$" => "")
 end
 
-function show_op_base(io::IO, T::OperatorSuperType)
+function show_op_base(@nospecialize(io::IO), @nospecialize(T::OperatorSuperType))
     print(io, _display_name(name(T)))
     if !isempty(op_indices(T))
         lowers = ""
@@ -228,19 +232,15 @@ function show_op_base(io::IO, T::OperatorSuperType)
         uppersempt::Bool = 1
         for (ind, pos) in op_indices(T)
             if pos.position == 0
-                if typeof(ind) == DummyPatternIndex
-                    uppers *= "?"
-                end
-                uppers = uppers * _display_name(ind.name)
+                (mark, nm) = _wild_mark(ind)
+                uppers = uppers * mark * _display_name(nm)
                 uppersempt = 0
                 lowers = lowers * "∘"
             else
                 uppers = uppers * "∘"
                 lowersempt = 0
-                if typeof(ind) == DummyPatternIndex
-                    lowers *= "?"
-                end
-                lowers = lowers * _display_name(ind.name)
+                (mark, nm) = _wild_mark(ind)
+                lowers = lowers * mark * _display_name(nm)
             end
         end
         if !uppersempt
@@ -277,31 +277,30 @@ function show_op_base(io::IO, T::OperatorSuperType)
 
 end
 
-function Base.show(io::IO, T::OperatorSuperType)
+function Base.show(@nospecialize(io::IO), @nospecialize(T::OperatorSuperType))
     show_op_base(io, T)
     print(io, "⟦")
     print(io, operand(T))
     print(io, "⟧")
 end
 
+"""
+An operator's weight in `w`: its operand's, minus one per index along `w`.
+"""
 function operator_weight(O::OperatorSuperType, w::String)
-    if singleterm(operand(O))
-        return term_weight(operand(O).summands[1][2], w)
-    else
-        throw(MixedWeightOperandTerms())
+    singleterm(operand(O)) || throw(MixedWeightOperandTerms())
+    wt = term_weight(operand(O).summands[1][2], w)
+    if O isa DerivativeSuperType && !(O isa VariationalSuperType) && any(c -> c.name == w, coord(O))
+        wt -= length(op_indices(O))
     end
+    return wt
 end
 
 function ==(a::OperatorSuperType, b::OperatorSuperType)
     # @show a
     # @show b
     # println("operator eqlt")
-    if name(a) == name(b) && indices(a) == indices(b) && operand(a) == operand(b)#may want better notion at some pt?
-        return true
-    else
-
-        return false
-    end
+    return _same_identity(a, b) && indices(a) == indices(b) && operand(a) == operand(b)
 end
 
 # function copy(T::OperatorSuperType)

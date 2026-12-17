@@ -12,7 +12,7 @@ mutable struct OperatorData <: TensorDataSuperType #?
     labels::Vector{Pair{String,IndexPosition}}
 
     function OperatorData(name::String, operand::TensorExpression, args...)
-        top = Tensor(name, args...)#change eventually to not have to do full construction
+        top = Tensor(build_tensor(name, args...)...)   #the operator's own data; not entered in the registry as a tensor
         op_data = data(top)
         op_inds = indices(top)
         operand = _apart_from_operator(operand, op_inds)
@@ -21,7 +21,7 @@ mutable struct OperatorData <: TensorDataSuperType #?
         # @show operand
         # @show indices(op_data)
         # @show indices(operand)
-        return new(name, operand, op_data, op_inds,
+        return new(op_data.name, operand, op_data, op_inds,       # normalised name, with marks before letters
             vcat(op_inds, indices(operand)),
             vcat(function_of(op_data), function_of(operand)),
             weights(operand),#merge(weights(operand),weights(op_data)), ### need to add weights... need to think about best way, since not homo across summands in texp. see operator_weight func
@@ -32,7 +32,7 @@ mutable struct OperatorData <: TensorDataSuperType #?
     """Operator part supplied directly (a tensor already built elsewhere), with its own indices."""
     function OperatorData(name::String, operand::TensorExpression,
         op_data::TensorData, op_inds::Vector{IndexPair})
-        return new(name, operand, op_data, op_inds,
+        return new(_mark_first(name), operand, op_data, op_inds,
             vcat(op_inds, indices(operand)),
             vcat(function_of(op_data), function_of(operand)),
             weights(operand),
@@ -64,7 +64,7 @@ mutable struct Operator <: OperatorSuperType
     data::OperatorData
     function Operator(name::String, operand, args...)
         dt = OperatorData(name, operand, args...)
-        new(dt)
+        _register!(new(dt))
     end
     function Operator(operd::OperatorData)
         new(operd)

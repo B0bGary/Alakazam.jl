@@ -66,5 +66,8 @@
 #     for (x, y) in zip(terms(sa.second), terms(sb.second))
 #         @show x == y, name(x), name(y), indices(x), indices(y)
 #     end
-    @test derive(commute_right(want, "D"))==(3*im+im*Δ)*(desc3)
+    # desc3 holds its 2 inside, P(2X): derive both sides
+    @test derive(commute_right(want, "D"))==derive((3*im+im*Δ)*(desc3))
+    # only the named operator moves: D past P_ρ to X
+    @test derive(commute_right(Pp2(D(Pp(X))), "D")) == derive((im + im*Δ) * Pp2(Pp(X)))
 end

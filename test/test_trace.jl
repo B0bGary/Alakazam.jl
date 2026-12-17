@@ -164,4 +164,16 @@
     @test tr4(G(μ) * G(ν) * Id) == 4 * Metric([μ => lower, ν => lower])
     # an identity carrying no index set has no dimension to report, so the trace stands
     @test tr4(IdMatrix()) == TensorExpression(Trace(IdMatrix()))
+
+    # derivative of a matrix stays inside the trace
+    let
+        st = IndexSet("trdm_st", 3, upper, Metric)
+        a, b = Index(["trdm_a", "trdm_b"], st)
+        xx = Coordinate("trdm_x", st)
+        φ = Tensor("trdm_φ", xx); η, ζ = Fermion("trdm_η", xx), Fermion("trdm_ζ", xx)
+        ∂(i, T) = Partial("∂", xx, i)(T)
+        @test !isZeroTens(eliminate_trace(Trace(∂(a => lower, φ * Gamma(b => upper)) * Gamma(b => lower))))
+        @test !isZeroTens(eliminate_trace(Trace(Gamma(b => upper) * ∂(a => lower, φ * Gamma(b => lower)))))
+        @test !isZeroTens(eliminate_trace(Trace(∂(a => lower, η * Gamma(b => upper)) * ζ * Gamma(b => lower))))
+    end
 end

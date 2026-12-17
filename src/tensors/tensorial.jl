@@ -38,7 +38,7 @@ function _tensordata_uid(name::String, function_of, weights, tableaux, labels,
         x ⊻= hash(t)
     end
     for (k, v) in weights
-        x ⊻= hash(v, hash(k))
+        x ⊻= _stable_hash(v, hash(k))       #a symbolic weight as in every Julia build (see _stable_hash)
     end
     return hash(x, h)
 end
@@ -57,6 +57,7 @@ struct TensorData <: TensorDataSuperType
     uid::UInt64
     function TensorData(name::String, function_of, weights, tableaux, labels,
                         numberfield::NumberSet = REAL_FIELD)
+        name = _mark_first(name)      # decorated names are stored with each mark before its letter
         new(name, function_of, weights, tableaux, labels, numberfield,
             _tensordata_uid(name, function_of, weights, tableaux, labels, numberfield))
     end
@@ -156,6 +157,7 @@ function build_tensor(name::String, args...)
         has_field || (numberfield = _default_numberfield(indices))
 
         tabs = has_tabs ? reduce_tableaux(tableaux) : tableaux
+        has_tabs && foreach(tab -> _check_tableau_sets(name, indices, tab), tabs)
 
         if !has_coords
             return (TensorData(name, function_of, weights, tabs, labels, numberfield), indices)
@@ -174,11 +176,6 @@ _with_name(p::TensorData, nm::String) =
     TensorData(nm, p.function_of, p.weights, p.tableaux, p.labels, p.numberfield)
 _with_tableaux(p::TensorData, tabs::Set{YoungTableau}) =
     TensorData(p.name, p.function_of, p.weights, tabs, p.labels, p.numberfield)
-"""Rebuild with a different number field. The name is left alone: bar-toggling belongs to
-conjugation, which decides it from the field rather than the other way round."""
-_with_numberfield(p::TensorData, f::NumberSet) =
-    TensorData(p.name, p.function_of, p.weights, p.tableaux, p.labels, f)
-
 # Defined here rather than in young.jl because that file loads before TensorData exists.
 function _add_tableau(p::TensorData, tab::YoungTableau)
     tabs = tableaux(p)
@@ -190,7 +187,37 @@ function _add_tableau(p::TensorData, tab::YoungTableau)
     push!(tabs, tab)
     return _with_tableaux(p, tabs)
 end
-add_tableau!(T::TensorSuperType, tab::YoungTableau) = (T.data = _add_tableau(T.data, tab); T)
+add_tableau!(T::TensorSuperType, tab::YoungTableau) =
+    (_check_tableau_sets(name(T), indices(T), tab); T.data = _add_tableau(T.data, tab); T)
+
+"""
+Throw if `tab` relates slots of different index sets.
+"""
+function _check_tableau_sets(nm, inds, tab::YoungTableau)
+    s = nothing
+    for k in tab.index_assignment
+        k <= length(inds) || continue
+        set = inds[k][1].index_set
+        if s === nothing
+            s = set
+        elseif !(set === s || set == s)
+            throw(ArgumentError("a symmetry of $nm exchanges slots of the index sets \"$(s.name)\" and " *
+                                "\"$(set.name)\": symmetrise only among indices of one set"))
+        end
+    end
+    return nothing
+end
+
+"""The index sets of the slots of `inds` the tableau `tab` covers, each once, in the order met (for split_index)."""
+function _tableau_sets(inds, tab::YoungTableau)
+    sets = IndexSet[]
+    for k in tab.index_assignment
+        k <= length(inds) || continue
+        set = inds[k][1].index_set
+        any(s -> s === set || s == set, sets) || push!(sets, set)
+    end
+    return sets
+end
 
 
 function _insert_coord!(v::Vector{Coordinate}, c::Coordinate)
@@ -217,7 +244,7 @@ mutable struct Tensor <: TensorSuperType
     indices::Vector{IndexPair}
     Tensor(d::TensorData, i::Vector{IndexPair}) = new(d, i)
     function Tensor(name::String, args...)
-        return new(build_tensor(name, args...)...)
+        return _register!(new(build_tensor(name, args...)...))
     end
 end
 
@@ -227,7 +254,7 @@ mutable struct Fermion <: TensorSuperType
     indices::Vector{IndexPair}
     Fermion(d::TensorData, i::Vector{IndexPair}) = new(d, i)
     function Fermion(name::String, args...)
-        return new(build_tensor(name, args...)...)
+        return _register!(new(build_tensor(name, args...)...))
     end
 end
 """Basic Boson. Bosonic no matter the assigned indices. Identical to a tensor otherwise."""
@@ -236,25 +263,26 @@ mutable struct Boson <: TensorSuperType
     indices::Vector{IndexPair}
     Boson(d::TensorData, i::Vector{IndexPair}) = new(d, i)
     function Boson(name::String, args...)
-        return new(build_tensor(name, args...)...)
+        return _register!(new(build_tensor(name, args...)...))
     end
 end
 
+# these are registered once, with their symmetry
 function SymmetricTensor(name::String, args...)
-    t = Tensor(name, args...)
+    t = Tensor(build_tensor(name, args...)...)
     if length(indices(t))>1
         add_tableau!(t, generate_symmetric_tableau(indices(t)))
         # data(t).tableaux = reduce_tableaux(tableaux(t))
     end
-    return t
+    return _register!(t)
 end
 
 function AntisymmetricTensor(name::String, args...)
-    t = Tensor(name, args...)
+    t = Tensor(build_tensor(name, args...)...)
     if length(indices(t))>1
         add_tableau!(t, generate_antisymmetric_tableau(indices(t)))
     end
-    return t
+    return _register!(t)
 end
 
 function RiemannTensor(args...)
@@ -262,12 +290,12 @@ function RiemannTensor(args...)
 end
 
 function RiemannTensor(name::String, args...)
-    t = Tensor(name, args...)
+    t = Tensor(build_tensor(name, args...)...)
     if length(indices(t)) != 4 #perhaps at some point want to fix this incase people have some sort of multi-metric gravity etc
         throw(ArgumentError("Riemann tensor must have exactly 4 indices"))
     end
     add_tableau!(t, generate_riemann_tableau())
-    return t
+    return _register!(t)
 end
 
 const Riemann=RiemannTensor
@@ -276,19 +304,22 @@ const Riemann=RiemannTensor
 #######
 # common tableaux generation functions
 ######
-# These tableaux are generated many times (eg in the metric), so we cache and share them
-const _SYM_TABLEAU_CACHE = Dict{Int,YoungTableau}()
-const _ASYM_TABLEAU_CACHE = Dict{Int,YoungTableau}()
+# cached tableaux (eg for the metric), filled at build time, read-only after
+const _TABLEAU_CACHE_RANKS = 32
+const _SYM_TABLEAU_CACHE = Dict{Int,YoungTableau}(k => YoungTableau([k], collect(1:k)) for k in 1:_TABLEAU_CACHE_RANKS)
+const _ASYM_TABLEAU_CACHE = Dict{Int,YoungTableau}(k => YoungTableau(fill(1, k), collect(1:k)) for k in 1:_TABLEAU_CACHE_RANKS)
 
 generate_symmetric_tableau(indices::Vector) = generate_symmetric_tableau(length(indices))
 generate_antisymmetric_tableau(indices::Vector) = generate_antisymmetric_tableau(length(indices))
 function generate_symmetric_tableau(n::Integer)
     k = Int(n)
-    return get!(() -> YoungTableau([k], collect(1:k)), _SYM_TABLEAU_CACHE, k)
+    t = get(_SYM_TABLEAU_CACHE, k, nothing)
+    return t === nothing ? YoungTableau([k], collect(1:k)) : t
 end
 function generate_antisymmetric_tableau(n::Integer)
     k = Int(n)
-    return get!(() -> YoungTableau(fill(1, k), collect(1:k)), _ASYM_TABLEAU_CACHE, k)
+    t = get(_ASYM_TABLEAU_CACHE, k, nothing)
+    return t === nothing ? YoungTableau(fill(1, k), collect(1:k)) : t
 end
 function generate_riemann_tableau()
     return YoungTableau([2, 2], [1, 3, 2, 4])
@@ -424,7 +455,7 @@ function TensorExpression(E1::TensorExpression, E2::TensorExpression)
         for k in 1:length(v)
             if v[k][2] == t
                 nc = v[k][1] + c
-                if isZero(nc)
+                if isZero(nc, true)
                     deleteat!(v, k)
                 else
                     v[k] = CoeffPair(nc, t)
@@ -453,7 +484,7 @@ function _prepend_merged(c, t::TensorTerm, v::Vector{CoeffPair})
     @inbounds for i in eachindex(v)
         if v[i][2] == t
             nc = v[i][1] + c
-            isZero(nc) && (w=copy(v); deleteat!(w, i); return isempty(w) ? zero() : TensorExpression(_RAW, w))
+            isZero(nc, true) && (w=copy(v); deleteat!(w, i); return isempty(w) ? zero() : TensorExpression(_RAW, w))
             w = copy(v);
             w[i] = CoeffPair(nc, t)
             return TensorExpression(_RAW, w)

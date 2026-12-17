@@ -145,5 +145,22 @@
         @test dtd(TensorExpression(δab * P(lower)) * ∂mm(∂mm(TensorExpression(R(upper))))) ==
               dtd(-1 * TensorExpression(δab) * ∂mm(TensorExpression(P(lower))) * ∂mm(TensorExpression(R(upper))))
     end
+    # exact coefficients: A(∂A)B ≡ -½A²∂B with ½ a rational, not 0.5
+    @test all(s -> s[1] isa Union{Integer,Rational}, summands(drop_total_derivatives_general(TensorExpression(A * B * ∂pp(A)))))
+    # ∂_σ(A^σ A^ρA_ρ), A_σ = η^{αβ}∂_αh_{βσ}: found whatever its indices' names (arXiv:2408.11892)
+    let gst = IndexSet("ibp_gap_greek", 4, upper)
+        gst.metric_type = nothing
+        gi = [Index(n, gst) for n in vcat(["μ", "ν", "ρ", "σ", "γ", "ϵ", "δ", "λ"], ["μ$k" for k in 1:16])]
+        k = Ref(6)
+        fresh() = (k[] += 1; gi[k[]])
+        gx = Coordinate("ibp_gap_x", gst)
+        η(i, j) = Tensor("η", IndexPair[i, j], generate_symmetric_tableau(2))
+        h(i, j) = Tensor("h", IndexPair[i, j], gx, generate_symmetric_tableau(2))
+        g∂(i, E) = PD("∂", E, [gx], [i])
+        gA(i) = (α = fresh(); β = fresh(); η(α => upper, β => upper) * g∂(α => lower, h(β => lower, i => lower)))
+        s, s2, r, r2 = fresh(), fresh(), fresh(), fresh()
+        J = g∂(s => lower, η(s => upper, s2 => upper) * gA(s2) * η(r => upper, r2 => upper) * gA(r) * gA(r2))
+        @test isZeroTens(drop_total_derivatives_general(simplify(apply_derivative(TensorExpression(J))); budget=6000))
+    end
 
 end

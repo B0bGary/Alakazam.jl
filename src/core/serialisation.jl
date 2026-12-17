@@ -76,6 +76,26 @@ _qualified_name(f) = string(nameof(parentmodule(f)), ".", nameof(f))
 #         error("Don't know how to serialise $(typeof(x)): issym=$(_issym(x)) iscall=$(_iscall(x)) isnumber=$(x isa Number)")
 #     end
 # end
+"""
+A number in exact JSON form (rational as num/den, complex as re/im).
+"""
+_json_number(x::Rational) = Dict("num" => numerator(x), "den" => denominator(x))
+_json_number(x::Complex) = Dict("re" => _json_number(real(x)), "im" => _json_number(imag(x)))
+_json_number(x) = x
+
+"""
+A number of type `T` read back from `_json_number`'s form.
+"""
+_number_from_json(::Type{T}, v) where {T<:Number} = convert(T, v)
+_number_from_json(::Type{T}, v) where {T<:Irrational} = T()
+_number_from_json(::Type{Complex{T}}, v) where {T<:Real} =
+    Complex{T}(_number_from_json(T, v["re"]), _number_from_json(T, v["im"]))
+function _number_from_json(::Type{Rational{I}}, v) where {I<:Integer}
+    v isa AbstractDict && return Rational{I}(v["num"], v["den"])
+    v isa AbstractFloat && return rationalize(I, v)
+    return convert(Rational{I}, v)
+end
+
 #latest symbolicsutils version
 function _tree_to_dict(x)
     if _issym(x)
@@ -83,12 +103,12 @@ function _tree_to_dict(x)
             "symtype"=>string(SymbolicUtils.symtype(x)))
     elseif SymbolicUtils.isconst(x)
         v = SymbolicUtils.unwrap_const(x)
-        Dict("kind"=>"number", "type"=>string(typeof(v)), "value"=>v)
+        Dict("kind"=>"number", "type"=>string(typeof(v)), "value"=>_json_number(v))
     elseif _iscall(x)
         Dict("kind"=>"term", "op"=>_qualified_name(SymbolicUtils.operation(x)),
             "args"=>[_tree_to_dict(a) for a in SymbolicUtils.arguments(x)])
     elseif x isa Number
-        Dict("kind"=>"number", "type"=>string(typeof(x)), "value"=>x)
+        Dict("kind"=>"number", "type"=>string(typeof(x)), "value"=>_json_number(x))
     else
         error("Don't know how to serialise $(typeof(x))")
     end
@@ -105,14 +125,7 @@ function _tree_from_dict(d)
         f = _resolve_qualified(d["op"])
         f((_tree_from_dict(a) for a in d["args"])...)
     elseif kind == "number"
-        T = _resolve_type(d["type"])
-        v = d["value"]
-
-        if T <: Complex
-            return T(v["re"], v["im"])
-        else
-            return convert(T, v)
-        end
+        return _number_from_json(_resolve_type(d["type"]), d["value"])
     else
         error("Unknown kind $kind")
     end
@@ -130,20 +143,41 @@ end
 
 """
 Save an Alakazam object to "filename".json. Converted to canonical json form.
-Overwrite the specified file."""
+Overwrite the specified file.
+A vector, tuple, named tuple or Dict of them is saved as one."""
 function save(obj, filename::String, save_headers::Bool=false)
     write(filename*".json", to_JSON(obj, save_headers))
 end
 
-to_JSON(x) = JSON.json(Dict("expression"=>to_dict(x)))
+to_JSON(x) = (_check_savable(x); JSON.json(Dict("expression"=>to_dict(x))))
 
-to_JSON(x, headers::Bool) = headers ? JSON.json(Dict("header"=>get_header(), "expression"=>to_dict(x))) : to_JSON(x)
+to_JSON(x, headers::Bool) =
+    headers ? (_check_savable(x); JSON.json(Dict("header"=>get_header(), "expression"=>to_dict(x)))) : to_JSON(x)
+
+# refused when saved, not found unreadable when loaded
+_check_savable(x) = nothing
+_check_savable(x::Union{AbstractArray,Tuple,NamedTuple}) = foreach(_check_savable, x)
+function _check_savable(x::Union{AbstractDict,AbstractSet})
+    x isa Dict && keytype(x) <: Union{AbstractString,Symbol,Integer} ||
+        throw(ArgumentError("a $(typeof(x)) cannot be loaded again: save a vector, or a Dict with strings, " *
+                            "symbols or integers as keys"))
+    foreach(_check_savable, values(x))
+end
 
 """
 Get's global information to be serialised.
-Includes coordinates, IndexSets, sort_order, and anything else defined by the user.
+Includes coordinates, IndexSets, sort_order, registered objects, and anything else defined by the user.
 """
-get_header() = to_dict(global_values)
+function get_header()
+    h = to_dict(global_values)
+    # only those on saved sets and coordinates, in a fixed order
+    saved(v) = all(s -> get(SET_REGISTRY, s.name, nothing) === s, v.sets) &&
+               all(c -> get(COORD_REGISTRY, c.name, nothing) === c, v.coords)
+    objs = sort!(filter!(saved, registered()); by=v -> (_registry_name(v.object), string(v.kind), [s.name for s in v.sets],
+                                                         [c.name for c in v.coords]))
+    h["value"]["objects"] = Dict("type" => "registered", "value" => [to_dict(v.object) for v in objs])
+    return h
+end
 get_header_json() = JSON.json(Dict("header"=>get_header()))
 # `get_header_json()`, not `get_header_json`: without the call this wrote the FUNCTION OBJECT and
 # raised `MethodError: no method matching write(::IOStream, ::typeof(get_header_json))`, so this
@@ -154,11 +188,16 @@ save_header(filename::String) = write(filename*".json", get_header_json())
 ##########################################
 
 #global vars
-to_dict(x::Union{Number,AbstractString,Symbol,Bool,Char,Nothing}) =
+to_dict(x::Union{Number,SymbolicUtils.BasicSymbolic}) = treat_coef(x)
+to_dict(x::Union{AbstractString,Symbol,Char,Nothing}) =
     Dict("type"=>string(typeof(x)), "value"=>x)
 
-to_dict(x::Union{AbstractArray,Tuple}) =
+to_dict(x::Union{AbstractVector,Tuple}) =
     Dict("type"=>string(typeof(x)), "value"=>[to_dict(v) for v in x])
+to_dict(x::AbstractArray) =
+    Dict("type"=>string(typeof(x)), "value"=>[to_dict(v) for v in vec(x)], "size"=>collect(size(x)))
+to_dict(x::NamedTuple) =
+    Dict("type"=>"NamedTuple", "names"=>collect(string.(keys(x))), "value"=>[to_dict(v) for v in x])
 
 function to_dict(x::Dict)
     Dict("type"=>string(typeof(x)), "value"=>Dict(k=>to_dict(v) for (k, v) in x))
@@ -182,6 +221,8 @@ _ser_field(v::Coordinate) = Dict("__ref__" => "Coordinate", "name" => v.name)
 # {"type":"String","value":...} sends revival through `reconstruct(String, ...)`, which has no
 # method -- the wrapper is only useful for values whose type cannot be inferred from the JSON.
 _ser_field(v::Union{Number,AbstractString,Symbol,Bool,Char,Nothing}) = v
+# a Num (symbolic dimension) stored as a coefficient
+_ser_field(v::Symbolics.Num) = treat_coef(v)
 _ser_field(v::Union{AbstractArray,Tuple}) = [_ser_field(e) for e in v]
 # A Type is stored as its name. Descending into one instead reaches Julia's own type internals
 # (`Core.TypeName` and friends), which are self-referential -- that recursion is unbounded and
@@ -224,7 +265,8 @@ to_dict(x::IndexSet) = Dict(
     # the remaining fields stay RAW: `IndexSet` has `from_field` handlers matched to those exact
     # forms (metric_type as a type name, default_position, grading), and wrapping them here would
     # hand those handlers a shape they do not expect.
-    (string(f) => getfield(x, f)
+    # a symbolic dimension (range, signature) is written as a Num coefficient
+    (string(f) => (f in (:range, :signature) ? _ser_field(getfield(x, f)) : getfield(x, f))
      for f in fieldnames(typeof(x)) if f ∉ (:indices, :conjugate, :algebra, :metric_function))...
 )
 
@@ -349,8 +391,13 @@ function treat_coef(x::SymbolicUtils.BasicSymbolic)
     Dict("type" => "SymbolicUtils.BasicSymbolic", "value" => _tree_to_dict(x))
 end
 function treat_coef(x::Number)
-    Dict("type"=>string(typeof(x)), "value"=>x)
+    Dict("type"=>string(typeof(x)), "value"=>_json_number(x))
 end
+# a Num is stored as the symbolic expression it wraps
+treat_coef(x::Symbolics.Num) = Dict("type" => "Symbolics.Num", "value" => _tree_to_dict(Symbolics.unwrap(x)))
+# a complex Num as real and imaginary parts
+treat_coef(x::Complex{Symbolics.Num}) =
+    Dict("type" => "Complex{Symbolics.Num}", "value" => Dict("re" => treat_coef(real(x)), "im" => treat_coef(imag(x))))
 
 function to_dict(x::TensorExpression)
     return Dict("type"=>string(typeof(x)), "summands"=>[Dict("coef"=>treat_coef(coef(t)), "summand"=>to_dict(term(t))) for t in summands(x)])
@@ -440,10 +487,23 @@ function import_header(s, into::Module=Main)
         reconstruct_header(data["index_sets"], Val(Symbol("index_sets")), into)
     end
     for key in keys(data)
-        key == "index_sets" ? continue : reconstruct_header(data[key], Val(Symbol(key)), into)
+        key in ("index_sets", "objects") ? continue : reconstruct_header(data[key], Val(Symbol(key)), into)
     end
     # last: a set's metric_function names coordinates, which exist only once the loop above is done
     "index_sets" in keys(data) && _relink_metric_functions(data["index_sets"])
+    # and the named objects, which refer to the sets and coordinates
+    "objects" in keys(data) && reconstruct_header(data["objects"], Val(:objects), into)
+end
+
+"""The named objects of a saved session, entered in the registry as their constructors would. One
+this session has made in the same form (its kind, its slots' sets and levels, what it acts along) is
+kept, as a set or a coordinate made already is."""
+function reconstruct_header(s, ::Val{:objects}, into::Module=Main)
+    for d in s["value"]
+        t = from_dict(d, into)
+        any(v -> _same_variant(v, t), registered(_registry_name(t))) && continue
+        _register!(t)
+    end
 end
 
 """Resolve the coordinate names each stored index set's metric depends on. Files written before
@@ -521,6 +581,8 @@ function reconstruct_header(s, ::Val{:sort_order}, into::Module=Main)
     end
     custom_sort_order!(nd)
 end
+# the names declared traceless
+reconstruct_header(s, ::Val{:traceless}, into::Module=Main) = traceless!(keys(s["value"])...)
 function reconstruct_header(s, ::Val{:derivative_actions}, into::Module=Main)
     for deriv_entry in s["value"]
         D = from_dict(deriv_entry["derivative"], into)
@@ -602,6 +664,7 @@ function from_field(::Type{T}, ::Val{:operator_indices}, v, into::Module=Main) w
 end
 
 function from_field(::Type{T}, ::Val{:metric_type}, v, into::Module=Main) where T
+    v === nothing && return nothing             #a set without a metric, which the constructor reads as such
     return eval(Meta.parse(v))
 end
 """
@@ -706,11 +769,13 @@ end
 """Tensors serialise as one "data" block; split it back into data and indices."""
 function reconstruct(T::Type{<:TensorSuperType}, d, into::Module=Main)
     parts = _tensor_parts(d["data"], into)
-    haskey(d, "extra") || return T(parts...)
     # extras follow data/indices in declaration order, which is the order the constructors take
-    extras = Any[from_field(T, Val(f), d["extra"][string(f)], into)
-                 for f in fieldnames(T) if f !== :data && f !== :indices]
-    return T(parts..., extras...)
+    extras = haskey(d, "extra") ? Any[from_field(T, Val(f), d["extra"][string(f)], into)
+                                      for f in fieldnames(T) if f !== :data && f !== :indices] : Any[]
+    t = T(parts..., extras...)
+    # levels must still suit a δ, metric or ϵ
+    _keeps_levels(t) && !_levels_ok(t, indices(t)) && throw(_levels_error(t, indices(t)))
+    return t
 end
 
 """
@@ -724,6 +789,16 @@ function reconstruct(T::Type{<:OperatorSuperType}, d, into::Module=Main)
     return T(args...)
 end
 
+# a function by qualified name, its exponent as a coefficient
+treat_field(x::Fn, f::Function) = _qualified_name(f)
+treat_field(x::Fn, p::Union{Number,SymbolicUtils.BasicSymbolic}) = treat_coef(Symbolics.unwrap(p))
+from_field(::Type{Fn}, ::Val{:f}, v, into::Module=Main) = _resolve_qualified(v)
+function from_field(::Type{Fn}, ::Val{:p}, v, into::Module=Main)
+    v === nothing && return nothing
+    p = from_json_value(v, into)
+    return p isa SymbolicUtils.BasicSymbolic ? Symbolics.wrap(p) : p     # a symbolic exponent is wrapped back into a Num
+end
+
 #generic reconstruction
 function reconstruct(T, d, into::Module=Main)
     args = map(fieldnames(T)) do f
@@ -734,11 +809,13 @@ end
 
 
 function reconstruct(::Type{IndexSet}, d, into::Module=Main)
-    args = [
-        from_field(IndexSet, Val(f), d[string(f)], into)
-        #a field missing from an older file is left at its default: the constructor reads by type, not position
-        for f in fieldnames(IndexSet) if f != :indices && haskey(d, string(f))
-    ]
+    # missing fields keep their defaults (read by type); nothing = no metric
+    args = Any[]
+    for f in fieldnames(IndexSet)
+        (f == :indices || !haskey(d, string(f))) && continue
+        v = from_field(IndexSet, Val(f), d[string(f)], into)
+        (v === nothing && f != :metric_type) || push!(args, v)
+    end
     iset = IndexSet(args...)
     for name in d["indices"]
         register_indices(name, iset, into)
@@ -809,15 +886,30 @@ function reconstruct(::Type{OperatorData}, d, into::Module=Main)
 end
 
 
-function reconstruct(::Type{N}, d, into::Module=Main) where N<:Number
-    v = d["value"]
-
-    if N <: Complex
-        return N(v["re"], v["im"])
-    end
-
-    return convert(N, v)
+# collections, each element in its own form
+_read_values(d, into::Module) = identity.(Any[from_dict(v, into) for v in d["value"]])
+function reconstruct(T::Type{<:AbstractArray}, d, into::Module=Main)
+    vs = _read_values(d, into)
+    haskey(d, "size") && (vs = reshape(vs, Int.(d["size"])...))
+    return T <: Array ? convert(T, vs) : vs
 end
+reconstruct(::Type{<:Tuple}, d, into::Module=Main) = Tuple(_read_values(d, into))
+reconstruct(::Type{<:NamedTuple}, d, into::Module=Main) =
+    NamedTuple{Tuple(Symbol.(d["names"]))}(Tuple(_read_values(d, into)))
+function reconstruct(T::Type{<:Dict}, d, into::Module=Main)
+    K = keytype(T)
+    readkey(k) = K <: Symbol ? Symbol(k) : K <: Integer ? parse(K, String(k)) : String(k)
+    return T(readkey(k) => from_dict(v, into) for (k, v) in d["value"])
+end
+reconstruct(::Type{<:AbstractString}, d, into::Module=Main) = String(d["value"])
+reconstruct(::Type{Symbol}, d, into::Module=Main) = Symbol(d["value"])
+reconstruct(::Type{Char}, d, into::Module=Main) = only(d["value"])
+reconstruct(::Type{Nothing}, d, into::Module=Main) = nothing
+
+reconstruct(::Type{N}, d, into::Module=Main) where N<:Number = _number_from_json(N, d["value"])
+reconstruct(::Type{Symbolics.Num}, d, into::Module=Main) = Symbolics.wrap(_tree_from_dict(d["value"]))
+reconstruct(::Type{Complex{Symbolics.Num}}, d, into::Module=Main) =
+    Complex(from_json_value(d["value"]["re"], into), from_json_value(d["value"]["im"], into))
 
 function reconstruct(::Type{N}, d, into::Module=Main) where N<:SymbolicUtils.BasicSymbolic
     return _tree_from_dict(d["value"])

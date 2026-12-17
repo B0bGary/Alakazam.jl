@@ -14,17 +14,23 @@ mutable struct YoungTableau
     adj_matrix::Base.Matrix{Int64}
     row_cycles::Vector{PermCycles}
     col_cycles::Vector{PermCycles}
-    cycles_ready::Bool
+    @atomic cycles_ready::Bool          #set once the cycles are in place, so another thread reading it sees them
 end
 
+const _CYCLES_LOCK = ReentrantLock()
+
 """
-Populate a tableau's cached permutation generators if they haven't been built yet.
+Build a tableau's permutation generators once, under a lock (tableaux are shared).
 """
 function ensure_cycles!(t::YoungTableau)
-    t.cycles_ready && return t
-    t.row_cycles = PermCycles[perm_cycles(g) for g in row_generators(t.tableau)]
-    t.col_cycles = PermCycles[perm_cycles(g) for g in column_generators(t.tableau)]
-    t.cycles_ready = true
+    (@atomic :acquire t.cycles_ready) && return t
+    @lock _CYCLES_LOCK begin
+        if !(@atomic :acquire t.cycles_ready)
+            t.row_cycles = PermCycles[perm_cycles(g) for g in row_generators(t.tableau)]
+            t.col_cycles = PermCycles[perm_cycles(g) for g in column_generators(t.tableau)]
+            @atomic :release t.cycles_ready = true
+        end
+    end
     return t
 end
 
@@ -281,7 +287,7 @@ function cycles_to_string(cycles)
 end
 
 """
-Currently unused, from old version which stored this data but was too slow for large tableaux. 
+Currently unused, from old version which stored this data but was too slow for large tableaux.
 Generates all permutations permitted by a tableau. Exponentially grows.
 """
 function young_symmetry_sets(rows)
@@ -303,8 +309,8 @@ function young_symmetry_sets(rows)
         end
     end
 
-    sort!(unique(sym))
-    sort!(unique(antisym))
+    sym = sort!(unique(sym))
+    antisym = sort!(unique(antisym))
 
     sym, antisym
 end

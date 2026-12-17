@@ -27,13 +27,14 @@ The functional derivative `δS/δφ` of the action `S = ∫L`, to any order in d
 Boundary terms are dropped, which for a covariant derivative assumes the integration by parts holds for it. 
 """
 function functional_derivative(L::Tensorial, φ::TensorSuperType)
-    L = product_rule(copy(TensorExpression(L)))   #a copy: product_rule sets operands in place
+    # take scalars out of traces, so a field under a trace is a factor of its own
+    L = product_rule(factor_trace(_derivatives_within(copy(TensorExpression(L)))))   #a copy: product_rule sets operands in place
     claimed = IndexTypes[]
     collect_indices!(claimed, L)
     collect_indices!(claimed, φ)
     #one variable per distinct chain: an occurrence that an earlier variable already takes is not new
     vars = TensorSuperType[]
-    for (_, tt) in summands(L), t in terms(tt)
+    for t in _factors_through_functions(L)        #includes derivatives inside a function's operand
         t isa DerivativeSuperType || continue
         ops = get_operator_chain(t, DerivativeSuperType)
         cur = isTensor(operand(last(ops)))
@@ -88,6 +89,9 @@ mutable struct VariationalDerivative <: VariationalSuperType
     end
 end
 
+# variations are distinguished by the field they vary by
+_extra_identity(V::VariationalDerivative) = V.var
+
 """Custom grading for variational derivatives to account for the w/r variable"""
 function grading(D::VariationalSuperType)
     grade = (grading(operand(D))+grading(D.var))%2
@@ -101,6 +105,9 @@ end
 
 coord(V::VariationalSuperType)=get_operand_function_of(operand(V))
 
+# a variation in a product uses its own method
+_apply_outer(D::VariationalSuperType) = apply_derivative(D)
+
 function apply_derivative(D::VariationalSuperType)
     var = D.var
     vnames = [q[1] for q in indices(var)]
@@ -110,7 +117,8 @@ function apply_derivative(D::VariationalSuperType)
                             "variation would then carry twice; name the field's indices apart"))
     #dummies of L that the field's indices would meet in a delta are renamed out of the way, on a copy:
     #L is the caller's, and product_rule too sets its operators' operands in place
-    L = product_rule(rename_dummies_excluded(L, vnames))
+    # scalars out of traces, so a field there varies like any other
+    L = product_rule(factor_trace(_derivatives_within(rename_dummies_excluded(L, vnames))))
     #the Leibniz rule, graded: each occurrence of the field is replaced by deltas joining its slots to the
     #field's, the sign being that of moving the variation past the factors before it
     gvar = grading(var)
@@ -120,9 +128,23 @@ function apply_derivative(D::VariationalSuperType)
         grad = 0
         for j in eachindex(ts)
             d = _field_variation(ts[j], var)
+            # a matrix-valued field stays under its trace, where the variation is not defined
+            ts[j] isa TraceSuperType && _mentions_field(ts[j], var) &&
+                throw(ArgumentError("the variation by $var of $(ts[j]) is not defined: the field is a matrix under the trace"))
             if d !== nothing
                 f = TensorSuperType[ts[1:j-1]; d; ts[j+1:end]]
                 append!(out, summands((isodd(grad) ? -coef : coef) * TensorTerm(f)))
+            elseif ts[j] isa DifferentiableFunctionSuperType
+                # the chain rule, δf(X) = f′(X) δX
+                r = isodd(grad) ? -coef : coef
+                for t in ts[1:j-1]
+                    r *= t
+                end
+                r *= _variational_chain(ts[j], var, ts)
+                for t in ts[j+1:end]
+                    r *= t
+                end
+                append!(out, summands(TensorExpression(r)))
             end
             grad += grading(ts[j]) * gvar
         end
@@ -132,17 +154,42 @@ function apply_derivative(D::VariationalSuperType)
 end
 
 """
+Carry out derivatives inside operands, and of functions by the chain rule.
+"""
+_derivatives_within(L::TensorExpression) = transform(_derivatives_within, L)
+function _derivatives_within(t::TensorSuperType)
+    t isa OperatorSuperType || return t
+    t isa DerivativeSuperType && return _holds_function(operand(t)) ? apply_derivative(TensorExpression(t)) : t
+    isZeroTens(operand(t)) && return t                    # an operator with no operand
+    op = apply_derivative(_derivatives_within(operand(t)))
+    isZeroTens(op) && return _at_zero_operand(t)
+    return t isa DifferentiableFunctionSuperType ? Fn(t.f, op, t.p) : _with_operand(t, op)
+end
+
+"""Whether the field `var` appears anywhere in `t`, including inside operands."""
+_mentions_field(t::TensorSuperType, var::TensorSuperType) = _holds(t, u -> _field_variation(u, var) !== nothing)
+
+"""
+Is `t` the field `var` up to indices (an operator: the same one on that field)?
+"""
+function _is_field(t::TensorSuperType, var::TensorSuperType)
+    typeof(t) == typeof(var) || return false
+    if t isa OperatorSuperType
+        _same_identity(t, var) || return false
+        a, b = isTensor(operand(t)), isTensor(operand(var))
+        return a isa TensorSuperType && b isa TensorSuperType && _is_field(a, b)
+    end
+    return name(t) == name(var) && labels(t) == labels(var) && tableaux(t) == tableaux(var) &&
+           (isempty(function_of(var)) || function_of(t) == function_of(var))
+end
+
+"""
 The variation of the factor `t` by the field `var`: a delta joining each slot of `t` to the same slot
 of `var`, or a metric where their levels differ. `nothing` when `t` is not that field, a derivative of
 it included, which is a variable of its own; and at a different level over a set with no metric.
 """
 function _field_variation(t::TensorSuperType, var::TensorSuperType)
-    (typeof(t) == typeof(var) && name(t) == name(var)) || return nothing
-    if t isa DerivativeSuperType
-        #the same chain all the way down: ∂_μ∂_ν A is not ∂_a∂_b B
-        a, b = isTensor(operand(t)), isTensor(operand(var))
-        (a isa TensorSuperType && b isa TensorSuperType && _field_variation(a, b) !== nothing) || return nothing
-    end
+    _is_field(t, var) || return nothing
     ti, vi = indices(t), indices(var)
     length(ti) == length(vi) || return nothing
     d = TensorSuperType[]
@@ -164,26 +211,19 @@ it pairs correctly with every variation the field's symmetry allows. For a symme
 field that is the field's own symmetry; for a mixed one it is the transposed symmetry.
 """
 function _project_onto_field(R::TensorExpression, var::TensorSuperType)
-    s = var isa DerivativeSuperType ? isTensor(root_oprnd(var)) : var
-    (s isa TensorSuperType && !isempty(tableaux(s))) || return R
-    #the field's projector, tableau by tableau, read back as the index list each of its terms puts
-    #in the field's slots
-    perms = [(1 // 1, s)]
-    for tab in tableaux(s)
+    # an operator's tableaux cover its own slots only
+    if var isa OperatorSuperType
+        inner = isTensor(operand(var))
+        inner isa TensorSuperType && (R = _project_onto_field(R, inner))
+    end
+    isempty(tableaux(var)) && return R
+    # the field's projector, tableau by tableau
+    inds = collect(indices(var))
+    orders = Tuple{SymorNum,Vector{Pair{IndexTypes,IndexPosition}}}[(1 // 1, inds)]
+    for tab in tableaux(var)
         proj, norm = compute_young_projector(tab), 1 // compute_hook_product(tab)
-        perms = [(c * norm * c2, terms(tt)[1]) for (c, t) in perms for (c2, tt) in summands(apply_young_projector(t, proj))]
+        orders = Tuple{SymorNum,Vector{Pair{IndexTypes,IndexPosition}}}[(c * norm * c2, s2) for (c, s) in orders
+                                                                       for (c2, s2) in _permuted_slots(s, proj)]
     end
-    inds = indices(s)
-    out = CoeffPair[]
-    for (c, t) in perms
-        rep = Dict{IndexPair,IndexPair}()
-        for (v, u) in zip(inds, indices(t)), p in (upper, lower)
-            rep[u[1]=>p] = v[1] => p
-        end
-        Rk = copy(R)
-        set_indices_deep!(Rk, rep)
-        append!(out, summands(c * Rk))
-    end
-    isempty(out) && return zero()
-    return merge_sum(TensorExpression(out))
+    return _relabelled_sum(R, inds, orders)
 end

@@ -143,7 +143,7 @@ function reduce_bp_with(exp::TensorExpression, rules; passes::Int=12)
                     init=TensorExpression(e))
     cur = simplify(_sub(exp))
     for _ in 1:passes
-        acc = zero()
+        acc = CoeffPair[]
         for (c, tt) in summands(cur)
             t = TensorExpression(CoeffPair[CoeffPair(c, tt)])
             best, bestfired, bestn = nothing, false, typemax(Int)
@@ -155,9 +155,9 @@ function reduce_bp_with(exp::TensorExpression, rules; passes::Int=12)
                     best, bestfired, bestn = s, fired, n
                 end
             end
-            acc = acc + best
+            append!(acc, summands(TensorExpression(best)))
         end
-        nxt = simplify(acc)
+        nxt = simplify(TensorExpression(acc))
         nxt == cur && break
         cur = nxt
     end
@@ -174,36 +174,43 @@ reduce_bp_with(t::Tensorial, rules; kw...) = reduce_bp_with(TensorExpression(t),
 ##############################################################################################
 
 """
-The canonical form of a monomial: the term `simplify` reduces it to, paired with the coefficient
-that costs. `nothing` when the monomial vanishes or is not a single term.
+A monomial as `(t, k, sign, key)`: `simplify`'s term `t` with coefficient `k`, and its canonical key
+(`t` = sign × the key's term); `()` if it vanishes, `nothing` if not a single term.
 """
 function _canonical_monomial(tt::TensorTerm)
     e = simplify(TensorExpression(tt))
-    isZeroTens(e) && return nothing
+    isZeroTens(e) && return ()
     s = summands(e)
     length(s) == 1 || return nothing
-    return (s[1][2], s[1][1])
+    sg, key, _ = canonical_signature(s[1][2], true)
+    sg == 0 && return ()                        #its own negative
+    return (s[1][2], s[1][1], sg, key)
 end
 
-"""Index a canonical monomial into `basis`, returning its position."""
-function _basis_slot!(index::Dict{TensorTerm,Int}, basis::Vector{TensorTerm}, t::TensorTerm)
-    haskey(index, t) && return index[t]
+"""
+Position of a canonical monomial in `basis`, adding it if new.
+"""
+function _basis_slot!(index::Dict{Vector{UInt64},Int}, basis::Vector{TensorTerm}, signs::Vector{Int}, key, t, sg)
+    i = get(index, key, 0)
+    i == 0 || return i
     push!(basis, t)
-    return index[t] = length(basis)
+    push!(signs, sg)
+    return index[key] = length(basis)
 end
 
 """
-Expand an expression into a coefficient vector over `basis`, extending the basis with any
-monomial not yet seen. Returns `nothing` if some summand is not a usable monomial.
+`e`'s coefficients over `basis`, extended as needed; `nothing` if a summand is not one monomial
+(never dropped: that could fake a total derivative).
 """
-function _coefficient_vector!(index, basis, e::TensorExpression)
+function _coefficient_vector!(index, basis, signs, e::TensorExpression)
     acc = Dict{Int,Any}()
     for (c, tt) in summands(e)
         cm = _canonical_monomial(tt)
-        cm === nothing && continue
-        (t, k) = cm
-        i = _basis_slot!(index, basis, t)
-        acc[i] = get(acc, i, 0) + c * k
+        cm === nothing && return nothing
+        isempty(cm) && continue
+        (t, k, sg, key) = cm
+        i = _basis_slot!(index, basis, signs, key, t, sg)
+        acc[i] = get(acc, i, 0) + c * k * (sg * signs[i])
     end
     return acc
 end
@@ -216,9 +223,11 @@ Each such `∂_μ(g)` is a total derivative by construction, and expanding it ca
 expression, so the process repeats until done.
 """
 function _total_derivative_rows(exp::TensorExpression; budget::Int=512)
-    index = Dict{TensorTerm,Int}()
+    index = Dict{Vector{UInt64},Int}()
     basis = TensorTerm[]
-    target = _coefficient_vector!(index, basis, exp)
+    signs = Int[]
+    target = _coefficient_vector!(index, basis, signs, exp)
+    target === nothing && return (nothing, nothing, nothing)
     rows = Vector{Dict{Int,Any}}()
     seen = Set{TensorTerm}()
     frontier = copy(basis)
@@ -235,9 +244,9 @@ function _total_derivative_rows(exp::TensorExpression; budget::Int=512)
                     lowered[i] = (base, ops[[k for k in eachindex(ops) if k != j]])
                     g = TensorTerm(TensorSuperType[rebuild_nested(o, b) for (b, o) in lowered])
                     before = length(basis)
-                    row = _coefficient_vector!(index, basis,
+                    row = _coefficient_vector!(index, basis, signs,
                                                simplify(derive(_with_operand(ops[j], TensorExpression(g)))))
-                    isempty(row) || push!(rows, row)
+                    row === nothing || isempty(row) || push!(rows, row)
                     append!(next, basis[(before+1):end])
                 end
             end
@@ -256,7 +265,7 @@ function _echelon(rows::Vector{Dict{Int,Any}})
             filter!(p -> !_is_zero_coefficient(p.second), r)
             isempty(r) && break
             p = minimum(keys(r))
-            haskey(pivots, p) || (pivots[p] = _scale_row(r, inv(r[p])); break)
+            haskey(pivots, p) || (pivots[p] = _scale_row(r, _exact_power(r[p], -1)); break)     #1//2, not 0.5
             _subtract_row!(r, pivots[p], r[p])
         end
     end

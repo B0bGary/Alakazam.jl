@@ -174,4 +174,100 @@
     @test simplify(PartialDerivative("∂", trF * Tensor("A", [c => upper], x) + Tensor("B", [c => upper], x), [x], [c => lower]) -
                    PartialDerivative("∂", Tensor("B", [c => upper], x), [x], [c => lower])) == 0
     @test simplify(PartialDerivative("∂", PartialDerivative("∂", trF, [x], [d => lower]) * Tensor("A", [c => upper, d => upper], x), [x], [c => lower])) == 0
+
+    # a symmetry over slots of two index sets is refused at construction
+    let st2 = IndexSet("tab_st", 4, upper), fl2 = IndexSet("tab_fl", 3, upper)
+        m2, n2, i2 = Index("m", st2), Index("n", st2), Index("i", fl2)
+        @test_throws ArgumentError SymmetricTensor("S", [m2 => upper, i2 => upper])
+        @test_throws ArgumentError AntisymmetricTensor("A", [m2 => upper, i2 => upper])
+        @test_throws ArgumentError Tensor("T", [m2 => upper, i2 => upper, n2 => upper], YoungTableau([2], [1, 2]))
+        @test length(tableaux(Tensor("T", [m2 => upper, i2 => upper, n2 => upper], YoungTableau([2], [1, 3])))) == 1
+        @test length(tableaux(SymmetricTensor("S", [m2 => upper, n2 => lower]))) == 1
+    end
+
+    # permutation and tableau utilities
+    let A_ = Alakazam
+        @test A_.compose([2, 1, 3], [1, 3, 2]) == [2, 3, 1]
+        @test A_.cycles_to_string(A_.dict_to_cycles(Dict(1 => 2, 2 => 1, 3 => 3))) == "(1 2)"
+        @test A_.cycles_to_string(A_.dict_to_cycles(Dict(1 => 1))) == "()"
+        @test A_.apply_permutation_cycle([:a, :b, :c], "(1 2 3)") ==
+              A_.apply_permutation_cycles([:a, :b, :c], A_.perm_cycles(Dict(1 => 2, 2 => 3, 3 => 1))) == [:c, :a, :b]
+        @test A_.apply_permutation_cycle([:a, :b], "()") == [:a, :b]
+        @test A_.young_symmetry_sets([[1, 2]]) == (["()", "(1 2)"], String[])
+        @test A_.young_symmetry_sets([[1], [2]]) == (["()"], ["(1 2)"])
+        ts = YoungTableau[]
+        A_.append_offset!(ts, YoungTableau([2], [1, 2]))
+        A_.append_offset!(ts, YoungTableau([2], [1, 2]); base=1)
+        @test [t.index_assignment for t in ts] == [[1, 2], [4, 5]]
+        @test A_.swap_to_perm(3, (1, 3)) == [3, 2, 1]
+        # graded_swap: a sign for each pair of odd operators that swap order
+        Sθ = IndexSet("tab_θ", 2, upper, EpsilonTensor, fermionic)
+        ta, tb = Index(["tab_a", "tab_b"], Sθ)
+        xs = IndexSet("tab_xs", 3, upper, Metric)
+        tx, tθ = Coordinate("tab_x", xs), Coordinate("tab_θ", Sθ)
+        Φ = Tensor("tab_Φ", [tx, tθ])
+        d1, d2 = Partial("𝔡", tθ, ta => lower)(Φ), Partial("𝔡", tθ, tb => lower)(Φ)
+        p1 = Partial("∂", tx, Index("tab_i", xs) => lower)(Φ)
+        @test A_.graded_swap([d1, d2], (1, 2)) == ([d2, d1], -1)
+        @test A_.graded_swap([d1, p1, d2], (1, 3))[2] == -1
+        @test A_.graded_swap([p1, d1], (1, 2))[2] == 1
+    end
+
+    @testset "symmetrise and antisymmetrise" begin
+        let L = IndexSet("tab_sym_l", 4, upper, Metric), N = IndexSet("tab_sym_n", 2, upper, Metric)
+            a, b, c, d = Index(["tab_sa", "tab_sb", "tab_sc", "tab_sd"], L)
+            α = Index("tab_sα", N)
+            x = Coordinate("tab_sx", [L])
+            same(p, q) = isZeroTens(simplify(TensorExpression(p) - TensorExpression(q)))
+            T(i, j) = Tensor("tab_sT", [i => lower, j => lower])
+            T3(i, j, k) = Tensor("tab_sT3", [i => lower, j => lower, k => lower])
+            F(i, j) = Tensor("tab_sF", [i => lower, j => lower], generate_antisymmetric_tableau(2))
+            S(i, j) = Tensor("tab_sS", [i => lower, j => lower], generate_symmetric_tableau(2))
+            A(i) = Tensor("tab_sA", [i => lower], x)
+            B(i) = Tensor("tab_sB", [i => lower])
+            C(i) = Tensor("tab_sC", [i => lower])
+            V(i) = Tensor("tab_sV", [i => upper], x)
+            W(i) = Tensor("tab_sW", [i => upper])
+            ∂(i, X) = PD("tab_s∂", X, [x], [i => lower])
+            # weight 1/n!, every free index by default, or the indices given
+            @test same(symmetrise(T(a, b)), 1 // 2 * T(a, b) + 1 // 2 * T(b, a))
+            @test same(antisymmetrise(T(a, b)), 1 // 2 * T(a, b) - 1 // 2 * T(b, a))
+            @test same(symmetrise(T(a, b); normalise=false), T(a, b) + T(b, a))
+            @test same(antisymmetrise(T(a, b); normalise=false), T(a, b) - T(b, a))
+            @test same(symmetrise(T(a, b), a, b), symmetrise(T(a, b), [b, a]))
+            @test same(symmetrise(T(a, b), [a => lower, b => lower]), symmetrise(T(a, b)))
+            @test same(symmetrise(W(a) * W(b)), 1 // 2 * W(a) * W(b) + 1 // 2 * W(b) * W(a))
+            # each order's sign
+            @test same(antisymmetrise(A(a) * B(b) * C(c)),
+                       1 // 6 * (A(a) * B(b) * C(c) - A(a) * B(c) * C(b) - A(b) * B(a) * C(c) +
+                                 A(b) * B(c) * C(a) + A(c) * B(a) * C(b) - A(c) * B(b) * C(a)))
+            @test length(summands(symmetrise(A(a) * B(b) * C(c)))) == 6
+            # in some of the free indices
+            @test same(symmetrise(T3(a, b, c), a, c), 1 // 2 * T3(a, b, c) + 1 // 2 * T3(c, b, a))
+            @test same(antisymmetrise(T3(a, b, c), [b, c]), 1 // 2 * T3(a, b, c) - 1 // 2 * T3(a, c, b))
+            # projections: twice is once, and a declared symmetry answers
+            @test same(symmetrise(symmetrise(T3(a, b, c))), symmetrise(T3(a, b, c)))
+            @test same(antisymmetrise(antisymmetrise(T3(a, b, c))), antisymmetrise(T3(a, b, c)))
+            @test isZeroTens(simplify(symmetrise(antisymmetrise(T3(a, b, c), a, b), a, b)))
+            @test isZeroTens(simplify(symmetrise(F(a, b))))
+            @test isZeroTens(simplify(antisymmetrise(S(a, b))))
+            @test same(antisymmetrise(F(a, b)), F(a, b))
+            @test same(symmetrise(S(a, b)), S(a, b))
+            @test same(symmetrise(T(a, b)) + antisymmetrise(T(a, b)), T(a, b))
+            # a sum, an operator, and dummies left alone
+            @test same(symmetrise(T(a, b) + 3 * F(a, b)), symmetrise(T(a, b)))
+            @test same(antisymmetrise(∂(a, A(b))), 1 // 2 * ∂(a, A(b)) - 1 // 2 * ∂(b, A(a)))
+            @test same(symmetrise(T(a, b) * V(c) * A(c)), 1 // 2 * (T(a, b) + T(b, a)) * V(c) * A(c))
+            # one index, or none, is E itself
+            @test symmetrise(A(a)) == TensorExpression(A(a))
+            @test same(symmetrise(T(a, b), a), T(a, b))
+            @test isZeroTens(symmetrise(zero()))
+            # indices that cannot be permuted
+            @test_throws ArgumentError symmetrise(Tensor("tab_sM", [a => lower, α => lower]))
+            @test_throws ArgumentError symmetrise(Tensor("tab_sU", [a => upper, b => lower]))
+            @test_throws ArgumentError symmetrise(T(a, b) * V(c) * A(c), a, c)
+            @test_throws ArgumentError antisymmetrise(T(a, b), a, a)
+            @test_throws ArgumentError antisymmetrise(T(a, b), d)
+        end
+    end
 end

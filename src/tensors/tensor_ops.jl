@@ -5,8 +5,8 @@ set_default(convert_unicode=true)
 ##############################################################################################################################
 # generic application of a function to tensorial objs. this sort of pattern occurs a lot
 # i will progressively move to this syntax in future
-transform(f, exp::TensorExpression) = sum(c * transform(f, t) for (c, t) in summands(exp))
-transform(f, tt::TensorTerm) = prod(transform(f, t) for t in terms(tt))
+transform(f, exp::TensorExpression) = sum((c * transform(f, t) for (c, t) in summands(exp)); init=zero())
+transform(f, tt::TensorTerm) = isempty(terms(tt)) ? 1 : prod(transform(f, t) for t in terms(tt))
 transform(f, t::Tensorial) = f(t)
 
 
@@ -34,7 +34,7 @@ function ==(a::TensorSuperType, b::TensorSuperType)#name first since easiest dis
 end
 
 function Base.hash(d::TensorSuperType, h::UInt)::UInt
-    h = hash(typeof(d), h)
+    h = hash(nameof(typeof(d)), h)          #by name: a type's own hash is its address in this build
     h = hash(name(d), h)
     @inbounds for p in indices(d)
         h = hash(p[1].uid, hash(p[2].position, h))
@@ -104,7 +104,9 @@ end
 ==(N::SymorNum, T::Tensorial) = (T == N)
 ==(T::Tensorial, N::SymorNum) = TensorExpression(T) == TensorExpression(N)
 
+# Nums part by part: == on a Num builds an equation, not a Bool
 coeff_equal(a::Number, b::Number) =
+    a isa Complex{Num} || b isa Complex{Num} ? coeff_equal(real(a), real(b)) && coeff_equal(imag(a), imag(b)) :
     a isa Num || b isa Num ? coeff_equal(Symbolics.unwrap(a), Symbolics.unwrap(b)) : a == b
 coeff_equal(a, b) = isequal(a, b) || _sym_equal(a, b)   # symbolic fallback
 # @noinline _sym_equal(a, b) = Symbolics.simplify(Symbolics.expand(a - b)) === 0 #1.11 version
@@ -165,8 +167,16 @@ end
 
 cong(T1, T2) = T1≅T2
 
+# the difference simplified, derivatives applied: metrics, δ, gammas, the product rule
+function _deep_equal(a, b)
+    A, B = TensorExpression(a), TensorExpression(b)
+    isZeroTens(A) || isZeroTens(B) || _addable_nonlightcone(A, B) || return false
+    return isZeroTens(hard_simplify(apply_derivative(A - B); multiterm=true, findzeros=true))
+end
+
+≅(a::Tensorial, b::Tensorial) = TensorExpression(a) ≅ TensorExpression(b)
 function ≅(a::TensorTerm, b::TensorTerm)
-    return hard_equals(a, b)
+    return hard_equals(a, b) || _deep_equal(a, b)
 end
 
 ≅(a::TensorSuperType, b::TensorExpression) = (b ≅ a)
@@ -188,19 +198,23 @@ end
 function ≅(a::TensorSuperType, b::TensorSuperType)#change to use our tabelau code!
     function_of(a)==function_of(b) || return false
     (same, grweight) = same_tensor_mod_syms(a, b)
-    return (same && grweight == 1)
+    return (same && grweight == 1) || _deep_equal(a, b)
 end
 """
 `≅` is the deep equality test, so it opts into the multi-term (Young projector) comparison that
 `hard_simplify` leaves off by default. Two expressions differing by a Bianchi-type identity are
 therefore congruent even though neither `==` nor `hard_simplify` alone would merge them.
+
+Where they do not match so, their difference is simplified with its derivatives applied. Traces and the
+identities of a dimension are not tried (`eliminate_trace`, `hard_simplify(...; dimensional=true)`).
 """
 function ≅(a::TensorExpression, b::TensorExpression)
+    isZeroTens(a) || isZeroTens(b) || _addable_nonlightcone(a, b) || return false
     a = hard_merge(a)
     b = hard_merge(b)
     C=merge_sum_syms(a-b)
     m = hard_merge(symmetrise_partials(C); multiterm=true)
-    return m == zero()
+    return m == zero() || _deep_equal(a, b)
 end
 
 function ≅(a::OperatorSuperType, b::TensorExpression)
@@ -233,13 +247,13 @@ end
 Get all summands in a TensorExpression of a particular weight. For example, this may be terms that carry a particular polynomial weighting.
 """
 function get_weighted_terms(T::TensorExpression, w::String, value::Number)
-    new_exp = zero()
-    for summand in summands(T)
-        if term_weight(summand[2], w) == value
-            new_exp += summand[1] * summand[2]
-        end
-    end
-    return new_exp
+    return _keep_summands(s -> term_weight(s[2], w) == value, T)
+end
+
+"""The nonzero summands of `T` that `keep` accepts. They are already merged, so are not merged again."""
+function _keep_summands(keep, T::TensorExpression)
+    out = CoeffPair[s for s in summands(T) if !isZero(s[1]) && keep(s)]
+    return isempty(out) ? zero() : TensorExpression(_RAW, out)
 end
 
 """
@@ -247,14 +261,7 @@ Get all summands in a TensorExpression of below particular weight. For example, 
 Returns only weights<=value. Assumes weights are non-negative.
 """
 function drop_weight_above(T::TensorExpression, w::String, value::Number)
-    new_exp = zero()
-    i = 0
-    for summand in summands(T)
-        if term_weight(summand[2], w) <= value
-            new_exp += summand[1] * summand[2]
-        end
-    end
-    return new_exp
+    return _keep_summands(s -> term_weight(s[2], w) <= value, T)
 end
 
 """
@@ -263,13 +270,7 @@ Returns only weights>=value. Assumes weights are non-negative.
 This should be changed to be better
 """
 function drop_weight_below(T::TensorExpression, w::String, value::Number)
-    new_exp = zero()
-    for summand in summands(T)
-        if term_weight(summand[2], w) >= value
-            new_exp += summand[1] * summand[2]
-        end
-    end
-    return new_exp
+    return _keep_summands(s -> term_weight(s[2], w) >= value, T)
 end
 
 ##############################################################################################################################
@@ -343,13 +344,14 @@ end
 Rename, in place, the indices `T` uses, inside operands too, that are in `taken` and not in `keep`, to
 ones neither uses, each occurrence alike. By default only dummies are renamed, so the value is
 unchanged; pass `keep=()` to rename clashing free indices as well. `taken` may hold indices or index
-pairs. Lightcone indices, which repeat freely, and pattern indices are left alone.
+pairs and expressions (all their indices), or be one. Lightcone and pattern indices are left alone.
 
 `T` is edited, and with it any tensor it shares with other expressions (`TensorExpression(A)` holds
 `A` itself), so pass a copy of anything you do not own: `rename_dummies_excluded!(copy(E), taken)`.
 """
 function rename_dummies_excluded!(T::Tensorial, taken, keep=nothing)
-    any(q -> q isa Pair, taken) && (taken = [q isa Pair ? q[1] : q for q in taken])
+    taken isa Tensorial && (taken = (taken,))
+    any(q -> q isa Pair || q isa Tensorial || q isa Number, taken) && (taken = _taken_indices(taken))
     keep === nothing && (keep = Set(p[1] for p in free_indices_ordered(T)))
     used = OrderedSet{IndexSuperType}()
     collect_indices!(used, T)
@@ -369,6 +371,200 @@ end
 
 """`rename_dummies_excluded!` on a copy, leaving `T` and everything it shares untouched."""
 rename_dummies_excluded(T::Tensorial, taken, keep=nothing) = rename_dummies_excluded!(copy(T), taken, keep)
+
+# the indices a `taken` list stands for
+function _taken_indices(taken)
+    out = OrderedSet{IndexSuperType}()
+    for q in taken
+        q isa Tensorial ? collect_indices!(out, q) : q isa Pair ? push!(out, q[1]) : q isa Number || push!(out, q)
+    end
+    return out
+end
+
+"""
+    split_index(E, S => (S1, S2)) -> TensorExpression
+
+Each dummy pair of `S` summed as over `S1` plus over `S2` (Cadabra's `split_index`, `repeat=True`),
+operands included: k pairs give 2^k terms. Free indices are kept, nothing is simplified, and a
+metric, δ or ϵ on a pair being split is refused.
+
+    split_index(A(M => lower) * B(M => upper), S => (S1, S2))     # A_m B^m + A_a B^a
+"""
+function split_index(E::Tensorial, parts::Pair{IndexSet,<:Tuple{IndexSet,IndexSet}})
+    S, (S1, S2) = parts
+    coeff_equal(S1.range + S2.range, S.range) || throw(ArgumentError(
+        "split_index: $(S1.name) and $(S2.name) have ranges $(S1.range) + $(S2.range), not the $(S.range) of $(S.name)"))
+    S1.grading == S.grading == S2.grading ||
+        throw(ArgumentError("split_index: $(S1.name) and $(S2.name) must have the grading of $(S.name)"))
+    out, changed = _split_summands(TensorExpression(E), parts, IndexTypes[])
+    changed || return out
+    # blocks ordered only once every pair is split, or an operand's come out in another order
+    return first(_split_blocks(out, parts))
+end
+split_index(E::SymorNum, ::Pair{IndexSet,<:Tuple{IndexSet,IndexSet}}) = E
+
+# split per summand, avoiding `taken`; an operand's pairs split inside it first (else overcounted)
+function _split_summands(E::TensorExpression, parts, taken::Vector{IndexTypes})
+    S, (S1, S2) = parts
+    out = CoeffPair[]
+    changed = false
+    for (c, tt0) in summands(E)
+        used = OrderedSet{IndexSuperType}()
+        collect_indices!(used, tt0)
+        tt, inner = _split_operands(tt0, parts, IndexTypes[q for q in Iterators.flatten((taken, used))])
+        inner && (empty!(used); collect_indices!(used, tt))
+        changed |= inner
+        free = Set(p[1] for p in free_indices_ordered(tt))
+        pairs = IndexSuperType[q for q in used if q.index_set === S && !(q in free) && !isLightcone(q) &&
+                                                  !(q isa DummyPatternIndex)]
+        if isempty(pairs)
+            push!(out, CoeffPair(c, tt))
+            continue
+        end
+        changed = true
+        _split_refused(tt, pairs)
+        # every choice per pair, the first fastest (Iterators.product recompiled per pair count)
+        options = Tuple{IndexSet,Union{Nothing,IndexSuperType}}[_split_options(S1)..., _split_options(S2)...]
+        m = length(options)
+        for code in 0:(m^length(pairs)-1)
+            claimed = IndexTypes[q for q in Iterators.flatten((taken, used))]
+            rep = Dict{IndexPair,IndexPair}()
+            r = code
+            for q in pairs
+                P, comp = options[r%m+1]
+                r ÷= m
+                new = comp === nothing ? _fresh_index(P, claimed) : comp
+                comp === nothing && push!(claimed, new)
+                rep[q=>upper] = new => upper
+                rep[q=>lower] = new => lower
+            end
+            t2 = copy(tt)
+            set_indices_deep!(t2, rep)
+            push!(out, CoeffPair(c, t2))
+        end
+    end
+    changed || return E, false
+    return (isempty(out) ? zero() : TensorExpression(out)), true
+end
+
+# a symmetry spanning several sets split into per-set blocks: returns the sign, sets `moved[]`
+function _split_blocks!(T::TensorTerm, parts, moved::Ref{Bool})
+    sgn = 1
+    inner = Ref(false)
+    for t in terms(T)
+        sgn *= _split_blocks!(t, parts, inner)
+    end
+    inner[] && (update_indices!(T); moved[] = true)
+    return sgn
+end
+function _split_blocks!(O::OperatorSuperType, parts, moved::Ref{Bool})
+    any(tab -> length(_tableau_sets(op_indices(O), tab)) > 1, op_tableaux(O)) && throw(ArgumentError(
+        "split_index: the symmetry of the indices of $(name(O)) would exchange slots of two index sets"))
+    if O isa LieBracketSuperType
+        A, chA = _split_blocks(O.A, parts)
+        chA && (set_first!(O, A); moved[] = true)
+    end
+    X, chX = _split_blocks(operand(O), parts)
+    chX && (set_operand!(O, X); moved[] = true)
+    return 1
+end
+function _split_blocks(E::TensorExpression, parts)
+    out = CoeffPair[]
+    moved = Ref(false)
+    for (c, tt) in summands(E)
+        push!(out, CoeffPair(_split_blocks!(tt, parts, moved) * c, tt))
+    end
+    moved[] || return E, false
+    return TensorExpression(out), true
+end
+function _split_blocks!(@nospecialize(T::TensorSuperType), parts, moved::Ref{Bool})    #one method for every kind of tensor
+    tabs = tableaux(T)
+    inds = indices(T)::Vector{IndexPair}
+    any(tab -> length(_tableau_sets(inds, tab)) > 1, tabs) || return 1
+    moved[] = true
+    _, (S1, S2) = parts
+    rank(i) = i.index_set === S1 ? 1 : i.index_set === S2 ? 2 : 3
+    newinds = copy(inds)
+    newtabs = Set{YoungTableau}()
+    sgn = 1
+    for tab in tabs
+        if length(_tableau_sets(inds, tab)) == 1
+            push!(newtabs, tab)
+            continue
+        end
+        row, col = length(tab.row_lengths) == 1, all(==(1), tab.row_lengths)
+        (row || col) || throw(ArgumentError("split_index: the symmetry of $(name(T)) would relate its blocks by " *
+                                            "identities of several terms; only symmetric and antisymmetric groups of " *
+                                            "slots are split"))
+        slots = sort(tab.index_assignment)
+        perm = sortperm([rank(inds[k][1]) for k in slots]; alg=Base.Sort.MergeSort)
+        for (i, j) in enumerate(perm)
+            newinds[slots[i]] = inds[slots[j]]
+        end
+        col && (sgn *= permutation_sign(perm))
+        ranks = [rank(newinds[k][1]) for k in slots]
+        for r in unique(ranks)
+            sub = slots[ranks.==r]
+            length(sub) >= 2 && push!(newtabs, row ? YoungTableau([length(sub)], sub) : YoungTableau(ones(Int, length(sub)), sub))
+        end
+    end
+    set_indices!(T, newinds)
+    T.data = _with_tableaux(T.data, isempty(newtabs) ? notableaux() : reduce_tableaux(newtabs))
+    return sgn
+end
+_split_blocks!(T, parts, moved::Ref{Bool}) = 1
+
+# where a pair can go in P: a fresh index, or each component of a lightcone set
+function _split_options(P::IndexSet)
+    P.islightcone || return ((P, nothing),)
+    comps = Tuple((P, i) for i in P.indices if !(i isa DummyPatternIndex))
+    isequal(length(comps), P.range) || throw(ArgumentError("split_index: the set of components $(P.name) has range " *
+                                                    "$(P.range), but $(length(comps)) components are named"))
+    return comps
+end
+
+# split the pairs inside operands (and a bracket's first argument); copies only what changes
+function _split_operands(tt::TensorTerm, parts, taken::Vector{IndexTypes})
+    fs = terms(tt)
+    any(f -> f isa OperatorSuperType, fs) || return tt, false
+    new = copy(fs)
+    changed = false
+    for (k, f) in enumerate(fs)
+        f isa OperatorSuperType || continue
+        X, chX = _split_summands(operand(f), parts, taken)
+        A, chA = f isa LieBracketSuperType ? _split_summands(f.A, parts, taken) : (nothing, false)
+        (chX || chA) || continue
+        g = copy(f)
+        chX && set_operand!(g, X)
+        chA && set_first!(g, A)
+        collect_indices!(taken, g)
+        new[k] = g
+        changed = true
+    end
+    return (changed ? TensorTerm(new) : tt), changed
+end
+
+# refuse a metric, δ or ϵ on a pair being split
+function _split_refused(T, pairs)
+    if T isa OperatorSuperType
+        T isa LieBracketSuperType && _split_refused(first(T), pairs)
+        _split_refused(operand(T), pairs)
+    elseif T isa TensorExpression
+        for (_, t) in summands(T)
+            _split_refused(t, pairs)
+        end
+    elseif T isa TensorTerm
+        for t in terms(T)
+            _split_refused(t, pairs)
+        end
+    elseif T isa Union{MetricSuperType,KroneckerSuperType,EpsilonTensorSuperType}
+        for (i, _) in indices(T)
+            i in pairs && throw(ArgumentError("split_index: $(name(T)) is on the pair $(i.name) being split; " *
+                                              "eliminate it first, or write its blocks out"))
+        end
+    end
+    return nothing
+end
 
 ##############################################################################################################################
 ##############################################################################################################################
@@ -536,12 +732,110 @@ Map the position of every free index through f, leaving dummy pairs untouched.
 Dummies are skipped deliberately.
 Which indices are dummies is a property of the whole term, not of any one tensor, so the set is
 computed here and passed down.
+`f` takes `index => level`. A free δ moves as any tensor; a pair on a δ, metric or ϵ swaps ends.
 """
 function _map_free_positions(tt::TensorTerm, f)
-    dums = Set{UInt64}(d.uid for d in dummies(tt))
-    return prod(set_indices_deep!(copy(t),
-        IndexPair[(p[1].uid in dums ? p : (p[1] => f(p[2]))) for p in indices(t)])
-                for t in terms(tt))
+    # every factor, operands included, with its scope (1 the term, one per operand summand)
+    leaves = Tuple{TensorSuperType,Int}[]
+    dums = [Set{UInt64}(d.uid for d in dummies(tt))]
+    parent = [0]
+    function walk(t, sc)
+        push!(leaves, (t, sc))
+        t isa OperatorSuperType || return
+        for (_, s) in summands(operand(t))
+            push!(dums, Set{UInt64}(d.uid for d in dummies(s)))
+            push!(parent, sc)
+            k = length(dums)
+            foreach(u -> walk(u, k), terms(s))
+        end
+    end
+    foreach(t -> walk(t, 1), terms(tt))
+    # scope where p is a dummy, searching outward; 0 if free
+    function key(p, sc)
+        while sc != 0 && !(p[1].uid in dums[sc])
+            sc = parent[sc]
+        end
+        return (sc, p[1].uid)
+    end
+    held = [_keeps_levels(t) && any(p -> key(p, sc)[1] != 0, indices(t)) for (t, sc) in leaves]  # a δ, metric or ϵ with a dummy
+    # a δ with both indices free moves as any tensor (_relevel), unless its set cannot raise
+    lone = [t isa KroneckerSuperType && !h for ((t, _), h) in zip(leaves, held)]
+    function relevels(t)
+        inds = indices(t)
+        length(inds) == 2 || return false
+        S = inds[1][1].index_set
+        return inds[2][1].index_set === S && !S.islightcone && _can_raise_lower(S)
+    end
+    keep = [l && !relevels(t) for ((t, _), l) in zip(leaves, lone)]
+    flips = Dict{Tuple{Int,UInt64},Bool}()       # whether each dummy pair swaps levels, decided by those objects
+    # no metric: a free index stays put
+    function level(p, sc, moves)
+        k = key(p, sc)
+        k[1] == 0 && return moves && _can_raise_lower(p[1].index_set) ? f(p) : p[2]
+        return haskey(flips, k) ? (flips[k] ? op_pos(p[2]) : p[2]) : nothing
+    end
+    shares(i, j) = any(p -> (k = key(p, leaves[i][2]); k[1] != 0 && any(q -> key(q, leaves[j][2]) == k, _own_slots(leaves[j][1]))),
+                       _own_slots(leaves[i][1]))
+    # settle one group's levels; false, deciding nothing, on a conflict
+    function settle(group)
+        changed = true
+        while changed
+            changed = false
+            for (t, sc) in leaves[group]
+                inds = indices(t)
+                ls = [level(p, sc, true) for p in inds]
+                k = findfirst(!isnothing, ls)
+                k === nothing && continue
+                # a δ one up and one down, a metric or ϵ all at one level
+                want(j) = t isa KroneckerSuperType && j != k ? op_pos(ls[k]) : ls[k]
+                for j in eachindex(inds)
+                    if ls[j] === nothing
+                        flips[key(inds[j], sc)] = want(j) != inds[j][2]
+                        changed = true
+                    elseif ls[j] != want(j)
+                        for (u, su) in leaves[group], p in indices(u)
+                            delete!(flips, key(p, su))
+                        end
+                        return false
+                    end
+                end
+            end
+        end
+        return true
+    end
+    seen = falses(length(leaves))
+    for s in findall(held)
+        seen[s] && continue
+        group = [s]                               # the objects joined to this one through dummies
+        seen[s] = true
+        for i in Iterators.countfrom(1)
+            i > length(group) && break
+            for j in findall(held)
+                seen[j] || !shares(group[i], j) || (push!(group, j); seen[j] = true)
+            end
+        end
+        settle(group) || (keep[group] .= true)
+    end
+    # rebuild in walk order, operators around their operands
+    n, m = Ref(0), Ref(1)
+    function rebuild(t, sc)
+        i = (n[] += 1)
+        moved = IndexPair[p[1] => something(level(p, sc, !keep[i]), p[2]) for p in _own_slots(t)]
+        lone[i] && !keep[i] && return _relevel(t, moved, IndexTypes[])
+        t isa OperatorSuperType || return set_indices_deep!(copy(t), moved)
+        parts = CoeffPair[]
+        for (c, s) in summands(operand(t))
+            k = (m[] += 1)
+            append!(parts, summands(TensorExpression(c * prod((rebuild(u, k) for u in terms(s)); init=1))))
+        end
+        op = TensorExpression(parts)
+        O = isZeroTens(operand(t)) ? copy(t) : _with_operand(t, op)
+        set_op_indices!(O, moved)
+        update_indices!(O)
+        return O
+    end
+    isempty(terms(tt)) && return 1                    # a constant's term
+    return prod(rebuild(t, 1) for t in terms(tt))
 end
 function _map_free_positions(ex::TensorExpression, f)
     isZeroTens(ex) && return ex
@@ -554,6 +848,8 @@ _map_free_positions(t::TensorSuperType, f) = _map_free_positions(TensorTerm(t), 
 
 Return a copy of `T` with every free index moved to the upper position. Dummy pairs are left as
 they are. See also [`lower_all`](@ref) and [`flip_all`](@ref).
+
+A free δ becomes the metric, δ^μ_ν ↦ g^{μν} (sign per `antisym_contraction`); no metric, no move.
 """
 raise_all(T::Tensorial) = _map_free_positions(T, _ -> upper)
 
@@ -561,7 +857,7 @@ raise_all(T::Tensorial) = _map_free_positions(T, _ -> upper)
     lower_all(T)
 
 Return a copy of `T` with every free index moved to the lower position; the counterpart of
-[`raise_all`](@ref).
+[`raise_all`](@ref), with the same handling of δ, metric and ϵ.
 """
 lower_all(T::Tensorial) = _map_free_positions(T, _ -> lower)
 
@@ -570,8 +866,9 @@ lower_all(T::Tensorial) = _map_free_positions(T, _ -> lower)
 
 Return a copy of `T` with every free index position reversed, upper becoming lower and lower upper.
 Dummy pairs are left untouched, as for [`raise_all`](@ref) and [`lower_all`](@ref).
+A free δ flips as any tensor, δ^μ_ν ↦ δ_μ^ν (sign per `antisym_contraction`).
 """
-flip_all(T::Tensorial) = _map_free_positions(T, op_pos)
+flip_all(T::Tensorial) = _map_free_positions(T, p -> op_pos(p[2]))
 
 """Reverse the positions of the free indices of an expression; an alias for [`flip_all`](@ref)."""
 op_pos(tt::Tensorial) = flip_all(tt)
@@ -582,15 +879,13 @@ op_pos(tt::Tensorial) = flip_all(tt)
 ##############################################################################################################################
 """Update the external indices of TensorTerms and Operators from the true inner indices."""
 function update_ext_indices!(T::TensorExpression)
-    new_exp = zero()
+    out = CoeffPair[]
     for tens in summands(T)
-        if isZeroTens(tens[1])
-            continue
-        end
+        isZeroTens(tens[1]) && continue
         update_ext_indices!(tens[2])
-        new_exp += tens[1] * tens[2]
+        push!(out, tens)
     end
-    T = new_exp
+    T = TensorExpression(out)
 end
 
 function update_ext_indices!(T::TensorTerm)
@@ -629,10 +924,8 @@ function rename_dummies(T::TensorTerm)
         d.index_set in index_sets || push!(index_sets, d.index_set)
     end
 
-    all_indices = IndexTypes[]
-    for t in terms(T), i in indices(t)
-        i[1] in all_indices || push!(all_indices, i[1])
-    end
+    # every index in use, all operand summands (an operator lists only its first's)
+    all_indices = collect_indices!(IndexTypes[], T)
 
     dumm_uids = Set{UInt64}()
     for d in dumms
@@ -726,8 +1019,9 @@ function rename_dummies(T::TensorExpression)
 end
 function rename_dummies!(T::TensorExpression)
     s = summands(T)
+    rs = _tmap(p -> rename_dummies(p[2]), s)        #each term on its own, on several threads for a long sum
     for i in eachindex(s)
-        s[i] = CoeffPair(s[i][1], rename_dummies(s[i][2]))
+        s[i] = CoeffPair(s[i][1], rs[i])
     end
     return T
 end
@@ -795,6 +1089,20 @@ end
 
 @inline _signbit(s::Int) = s > 0 ? 0x01 : 0x02
 
+# several tableaux, each a row or a column, sharing no slot?
+function _disjoint_lines(tabs)
+    length(tabs) > 1 || return false
+    seen = UInt64(0)
+    for tab in tabs
+        (length(tab.row_lengths) == 1 || all(==(1), tab.row_lengths)) || return false
+        for s in tab.index_assignment
+            (s > 64 || seen & (UInt64(1) << (s - 1)) != 0) && return false
+            seen |= UInt64(1) << (s - 1)
+        end
+    end
+    return true
+end
+
 """
 Factors whose levels the metric of their sets does not move: a metric, etc.
 Used only for signature checking, not for blocking metric raising/lowering
@@ -807,12 +1115,13 @@ Does a dummy index contraction vanish due to symmetry against the symmetry of th
 One pass over the slots. Up to 64 of them, a mask of uid bits flags a slot that may repeat an earlier
 index, and only those look back for it, so a factor with no trace, nearly all of them, allocates nothing
 and compares nothing. Beyond 64 the mask fills, and a table of first slots takes its place.
+An operator's own (leading) slots count alike, as 𝒮^a_a(X).
 """
 function _trace_vanishes(T::TensorSuperType, inds)
     tabs = tableaux(T)
     isempty(tabs) && return false
-    (T isa OperatorSuperType || _keeps_levels(T)) && return false
-    n = length(inds)
+    _keeps_levels(T) && return false
+    n = T isa OperatorSuperType ? min(length(inds), length(op_indices(T))) : length(inds)
     if n <= 64
         mask = UInt64(0)
         @inbounds for q in 1:n
@@ -844,9 +1153,8 @@ end
     @inbounds inds[q][2] === pos && return false
     #a lightcone component repeated is not summed over
     (isLightcone(idx) || idx isa DummyPatternIndex) && return false
-    mt = idx.index_set.metric_type
-    mt === nothing && return false
-    m = mt <: SymMetricSuperType ? 1 : mt <: AntisymMetricSuperType ? -1 : 0
+    m = _pair_flip_sign(idx.index_set)
+    m == 0 && return false
     for tab in tabs
         #adj_matrix holds the sign of each slot exchange the tableau makes a symmetry, 0 for none
         q <= size(tab.adj_matrix, 1) || continue
@@ -854,31 +1162,202 @@ end
     end
     return false
 end
+
+# an operator's own pair against a factor's pair of the opposite symmetry: zero, as 𝒟^{αβ}(F_{αβ})
+# (left in, simplify flipped its sign at every call)
+_own_pair_vanishes(ts) = any(f -> _own_pair_vanishes(f, ts), ts)
+# f and the operators in its operand, against the factors ts
+function _own_pair_vanishes(f, ts)
+    f isa OperatorSuperType || return false
+    own, tabs = op_indices(f), tableaux(f)
+    for p in eachindex(own), q in (p + 1):length(own)
+        (x, lx), (y, ly) = own[p], own[q]
+        (x isa Index && y isa Index && lx === ly && x.uid != y.uid && !isLightcone(x) && !isLightcone(y)) || continue
+        s = _exchange_sign(tabs, p, q)
+        s == 0 && continue
+        h = nothing
+        for g in ts
+            h = _pair_holder(g, x, y, f)
+            h === nothing || break
+        end
+        h === nothing && continue
+        B, a, b, slots = h
+        (slots[a][2] === lx || slots[b][2] === lx) && continue
+        s * _exchange_sign(tableaux(B), minmax(a, b)...) == -1 && return true
+    end
+    S = summands(operand(f))
+    return length(S) == 1 && any(g -> _own_pair_vanishes(g, ts), terms(S[1][2]))
+end
+
+# names declared traceless (`traceless!`) => true; a Dict, so save/load and `clear_global!` see it
+const TRACELESS = Dict{String,Bool}()
+
+# the name a declaration is kept under
+_traceless_name(x::AbstractString) = String(x)
+_traceless_name(x::TensorSuperType) = name(x)
+
 """
-    find_canonical_rep(T::TensorSuperType) -> (sign, indices)
+    traceless!(objs...; remove=false)
+
+Declare objects and operators (or their names) traceless: a trace over two of their own slots (an
+operator's own indices) is zero, in `simplify`, `hard_simplify`, `reduce_clifford` and
+`invariant_form`. `remove=true` takes it back; returns the names declared.
+
+    traceless!(W)                      # W_{abcd} as the Weyl tensor
+    simplify(W(a => up, b, a, c))      # 0
+"""
+function traceless!(objs...; remove::Bool=false)
+    for x in objs
+        n = _traceless_name(x)
+        remove ? delete!(TRACELESS, n) : (TRACELESS[n] = true)
+    end
+    return sort!(collect(keys(TRACELESS)))
+end
+
+# f declared traceless, with two own slots on one index?
+function _own_trace(f, names)
+    haskey(names, name(f)) || return false
+    slots = _own_slots(f)
+    @inbounds for a in eachindex(slots), b in (a + 1):lastindex(slots)
+        slots[a][1].uid == slots[b][1].uid && return true
+    end
+    return false
+end
+
+# a declared trace through an uncontracted metric, form or δ, as ω_{ρσ}𝒟^{ρσ}?
+function _trace_through(fs, names)
+    for g in fs
+        (g isa SymMetricSuperType || g isa AntisymMetricSuperType || g isa KroneckerSuperType) || continue
+        gi = indices(g)
+        length(gi) == 2 || continue
+        x, y = gi[1][1].uid, gi[2][1].uid
+        for f in fs
+            f === g || !_traced_within(f, x, y, g, names) || return true
+        end
+    end
+    return false
+end
+# x, y on one declared object's own slots: f, or inside it past derivatives commuting with g?
+function _traced_within(f, x, y, g, names)
+    if haskey(names, name(f))
+        slots = _own_slots(f)
+        any(r -> r[1].uid == x, slots) && any(r -> r[1].uid == y, slots) && return true
+    end
+    (f isa DerivativeSuperType && commutes_with_metric(f, g)) || return false
+    S = summands(operand(f))
+    length(S) == 1 || return false
+    return any(h -> _traced_within(h, x, y, g, names), terms(S[1][2]))
+end
+
+# t if traceless, nothing if it vanishes, else with its operands' traces dropped
+function _without_traces(t::TensorTerm, names)
+    fs = terms(t)
+    _trace_through(fs, names) && return nothing
+    new = nothing
+    c = 1
+    for (k, f) in enumerate(fs)
+        _own_trace(f, names) && return nothing
+        f isa OperatorSuperType || continue
+        op = operand(f)
+        op isa TensorExpression || continue
+        op2 = _drop_traces(op, names)
+        op2 === op && continue
+        new === nothing && (new = Union{Nothing,TensorSuperType}[g for g in fs])
+        if isZeroTens(op2)
+            v = _at_zero_operand(f)
+            isZero(v) && return nothing
+            c *= v
+            new[k] = nothing
+        else
+            new[k] = _with_operand(f, op2)
+        end
+    end
+    new === nothing && return t
+    return c * TensorTerm(TensorSuperType[g for g in new if g !== nothing])
+end
+
+# E without the terms holding a declared trace, operands included; E itself if none
+function _drop_traces(E::TensorExpression, names)
+    S = summands(E)
+    out = nothing
+    for (k, s) in enumerate(S)
+        r = _without_traces(s[2], names)
+        if r === s[2]
+            out === nothing || push!(out, s)
+            continue
+        end
+        out === nothing && (out = S[1:(k - 1)])
+        r === nothing || append!(out, summands(TensorExpression(s[1] * r)))
+    end
+    out === nothing && return E
+    return isempty(out) ? zero() : TensorExpression(out)
+end
+# the factor (f or inside it, O apart) holding x and y on its own slots, with their places
+function _pair_holder(f, x, y, O)
+    if f !== O
+        slots = _own_slots(f)
+        a = findfirst(r -> r[1].uid == x.uid, slots)
+        b = findfirst(r -> r[1].uid == y.uid, slots)
+        (a === nothing) == (b === nothing) || return nothing
+        a === nothing || return (f, a, b, slots)
+    end
+    f isa OperatorSuperType || return nothing
+    S = summands(operand(f))
+    length(S) == 1 || return nothing
+    for g in terms(S[1][2])
+        h = _pair_holder(g, x, y, O)
+        h === nothing || return h
+    end
+    return nothing
+end
+# sign of swapping slots p < q under the tableaux, 0 if no symmetry
+function _exchange_sign(tabs, p::Int, q::Int)
+    for tab in tabs
+        q <= size(tab.adj_matrix, 1) || continue
+        s = tab.adj_matrix[p, q]
+        s != 0 && return Int(s)
+    end
+    return 0
+end
+"""
+    find_canonical_rep(T::TensorSuperType, inds=indices(T)) -> (sign, indices)
 
 Find the canonical index ordering for `T` under the symmetries described by its Young tableaux, together with the sign picked up in reaching it.
+`inds`: the slots to order, `T`'s own by default.
 
 Canonical form is the lexicographic ordering. Shortcut for fully symmetric or fully antisymmetric tensor using perm.
 Otherwise the tableaux generate a group of allowed index permutations, and the function searches it breadth-first for a representative matching the lexicographic target.
 """
-function find_canonical_rep(T::TensorSuperType)::Tuple{Int,Vector{IndexPair}}
-    inds = indices(T)
-    # Nothing to reorder below two indices
+function find_canonical_rep(T::TensorSuperType, inds=indices(T))::Tuple{Int,Vector{IndexPair}}
+    # under two indices, or no tableau: nothing to reorder
     length(inds) <= 1 && return (1, inds)
-    perm = sortperm(inds)
+    isempty(tableaux(T)) && return (1, inds)
+    perm = _small_sortperm((a, b) -> isless(inds[a], inds[b]), length(inds))
     lexo = inds[perm]
     _trace_vanishes(T, inds) && return (0, lexo)
 
     isSymmetric(T) && return (1, lexo)
     isAntisymmetric(T) && return (permutation_sign(perm), lexo)
+    tabs = tableaux(T)
+    # disjoint rows/columns (a gamma's vector, spinor slots): sort each, sign from the columns
+    if _disjoint_lines(tabs)
+        out = copy(inds)
+        sign = 1
+        for tab in tabs
+            slots = sort(tab.index_assignment)
+            vals = out[slots]
+            p = _small_sortperm((a, b) -> isless(vals[a], vals[b]), length(vals))
+            out[slots] = vals[p]
+            length(tab.row_lengths) > 1 && (sign *= permutation_sign(p))
+        end
+        return (sign, out)
+    end
 
     start_inds = inds
     best_inds = start_inds
     best_cost = rep_distance(lexo, start_inds)
     best_sign = 1
     # generators depend only on T's tableaux, so they are cached on each YoungTableau on first use
-    tabs = tableaux(T)
     if length(tabs) == 1
         tab = ensure_cycles!(first(tabs))
         row_cycles = tab.row_cycles
@@ -929,6 +1408,26 @@ function find_canonical_rep(T::TensorSuperType)::Tuple{Int,Vector{IndexPair}}
     end
 
     return (best_sign, best_inds)
+end
+
+"""
+`sortperm(1:n; lt)` for small `n`: the same insertion sort, without its allocations.
+"""
+function _small_sortperm(lt, n::Int; alg=Base.Sort.DEFAULT_STABLE)
+    n > 20 && return sortperm(1:n; lt=lt, alg=alg)
+    p = collect(1:n)
+    @inbounds for i in 2:n
+        x = p[i]
+        j = i
+        while j > 1
+            y = p[j-1]
+            lt(x, y) || break
+            p[j] = y
+            j -= 1
+        end
+        p[j] = x
+    end
+    return p
 end
 
 function permutation_sign(p)
@@ -985,26 +1484,44 @@ function apply_permutation_cycle(v::Vector, cycle::String)
 
     return result
 end
+
 """
-Sorts indices of a tensor into a canonical order, and applies the appropriate symmetries if the tensor is symmetric or antisymmetric. 
+Sorts indices of a tensor into a canonical order, and applies the appropriate symmetries if the
+tensor is symmetric or antisymmetric.
 Swaps are based on permutations allowed by the Young Tableau
 """
-function sort_symmetric(T::TensorSuperType)
-    (sign, new_inds) = find_canonical_rep(T)
+function sort_symmetric(T::TensorSuperType, rep=find_canonical_rep(T))
+    (sign, new_inds) = rep
     sign == 0 && return zero()
     T_new = copy(T)
-    set_indices!(T_new, new_inds)
+    _set_slots!(T_new, new_inds)
     return sign * T_new
 end
 
 function sort_symmetric!(T::TensorSuperType)
     (sign, new_inds) = find_canonical_rep(T)
-    set_indices!(T, new_inds)
+    _set_slots!(T, new_inds)
     return (sign, T)
+end
+
+# set a factor's slots; an operator's own indices too, or update_indices! undoes it
+function _set_slots!(T::TensorSuperType, inds)
+    if T isa OperatorSuperType
+        n = length(op_indices(T))
+        view(inds, 1:n) == op_indices(T) || set_op_indices!(T, inds[1:n])
+    end
+    set_indices!(T, inds)
+    return T
 end
 
 
 function simplify(T::TensorSuperType)#incase of operators.. (ops have their own)
+    # drop declared traces, as simplify does in a term
+    if !isempty(TRACELESS)
+        E = TensorExpression(T)
+        D = _drop_traces(E, TRACELESS)
+        D === E || return simplify(D)
+    end
     sort(T)
 end
 
@@ -1014,19 +1531,44 @@ function simplify(TEx::TensorTerm)
 end
 
 
-function simplify(TEx::TensorExpression)
+# remerge: how often merged powers may be simplified again
+# orient: turn plain tensors' pairs to one orientation (a function's operand is compared whole)
+function simplify(TEx::TensorExpression, remerge::Int=4, orient::Bool=false)
     # Collect first
-    exp=symmetrise_partials(collect_terms(TEx))
-    exp = pop_metric(exp)
-    exp = sort(exp)
-    exp = eliminate_epsilon(exp)
-    new_exp = simp_ops_n_sym(exp)
-    new_exp = contract_metrics(new_exp, Metric)
-    new_exp = eliminate_kronecker(new_exp)
+    new_exp = _rewrite(collect_terms(TEx), remerge, orient)
     new_exp = collect_terms(new_exp)
     new_exp = rename_dummies!(new_exp)
     new_exp = sort(new_exp)
     return new_exp
+end
+
+"""
+The rewriting passes of `simplify`, shared with `hard_simplify`.
+"""
+function _rewrite(exp::TensorExpression, remerge::Int, orient::Bool=false)
+    exp = symmetrise_partials(exp)
+    # matrix rules before sorting moves matrices apart (eliminate_matrices drags them together)
+    exp = TensorExpression(eliminate_matrices(exp; drag=false))
+    exp = _pop_metric_sum(exp, orient)
+    exp = sort(exp)
+    exp = eliminate_epsilon(exp)
+    hasfn, hasown = Ref(false), Ref(false)
+    new_exp = simp_ops_n_sym(exp, hasfn, nothing, hasown)
+    new_exp = contract_metrics(new_exp, Metric)
+    new_exp = eliminate_kronecker(new_exp)
+    # own-pair zeros, once metrics and deltas are in, so every pair is direct
+    hasown[] && any(s -> _own_pair_vanishes(terms(s[2])), summands(new_exp)) &&
+        (new_exp = _keep_summands(s -> !_own_pair_vanishes(terms(s[2])), new_exp))
+    isempty(TRACELESS) || (new_exp = _drop_traces(TensorExpression(new_exp), TRACELESS))
+    if hasfn[]                                         # merge powers of a common base, once metrics are contracted
+        new_exp, merged = _merge_powers(new_exp)
+        if merged !== nothing
+            # again, so their operands' dummies are named consistently
+            remerge > 0 && (merged = simplify(merged, remerge - 1, orient))
+            new_exp = new_exp + merged
+        end
+    end
+    return _chains_by_signature(new_exp)
 end
 
 canonicalise(T::Tensorial) = canonicalise(TensorExpression(T), true)
@@ -1038,34 +1580,143 @@ end
 canonicalize(T) = canonicalise(T)
 
 
-function simp_ops_n_sym(exp::TensorExpression)
+# hasfn, hasown: set on finding a function, an operator with a symmetry of its own
+# ctx: the term around an operand, whose dummies a function inside avoids
+# outer: the outermost term's factors, naming an operand's slots (_rep_by_names)
+function simp_ops_n_sym(exp::TensorExpression, hasfn=nothing, @nospecialize(ctx=nothing), hasown=nothing,
+                        outer::Union{Nothing,Vector{TensorSuperType}}=nothing)
     out = CoeffPair[]
     sizehint!(out, length(exp.summands))
+    changed = false
     for summand in exp.summands
         sorted = Any[]
         vanishes = false
+        same = true                 #every factor as it was
+        c = summand[1]
         for tens in summand[2].terms
             if typeof(tens) <: OperatorSuperType
-                op = simp_ops_n_sym(operand(tens))
+                # a function's operand is simplified in full
+                hasfn === nothing || tens isa DifferentiableFunctionSuperType && (hasfn[] = true)
+                hasown === nothing || isempty(tableaux(tens)) || (hasown[] = true)
+                op = tens isa DifferentiableFunctionSuperType ? _simplified_operand(tens, sorted, summand[2].terms, ctx) :
+                     simp_ops_n_sym(operand(tens), nothing,
+                                    _holds_function(operand(tens)) ? (sorted, summand[2].terms, tens, ctx) : nothing, hasown,
+                                    outer === nothing ? summand[2].terms : outer)
                 if op == zero() || op === nothing
-                    vanishes = true
-                    break
+                    # a function of zero is f(0); any other operator of zero vanishes
+                    v = _at_zero_operand(tens)
+                    if iszero(v)
+                        vanishes = true
+                        break
+                    end
+                    c *= v
+                    same = false
+                    continue
                 end
-                tens = copy(tens)       #copy on write
-                set_operand!(tens, op) #operator on nth term
+                # a function of a number, where exact, is a number
+                if tens isa DifferentiableFunctionSuperType && (v = _fn_at_number(tens, op)) !== nothing
+                    c *= v
+                    same = false
+                    continue
+                end
+                if op !== operand(tens)
+                    tens = copy(tens)       #copy on write
+                    set_operand!(tens, op) #operator on nth term
+                    same = false
+                end
             end
-            st = sort_symmetric(tens)
+            # keep a factor already in order (an operator only if no number comes out)
+            rep = outer === nothing ? find_canonical_rep(tens) : _rep_by_names(tens, outer)
+            if rep[1] == 1 && rep[2] == indices(tens) &&
+               !(tens isa OperatorSuperType && singleterm(operand(tens)) && !isequal(summands(operand(tens))[1][1], 1))
+                push!(sorted, tens)
+                continue
+            end
+            same = false
+            st = sort_symmetric(tens, rep)
             if isZeroTens(st)
                 vanishes = true
                 break
             end
             push!(sorted, st)
         end
-        vanishes && continue
-        append!(out, summands(TensorExpression(_factor_product(sorted, summand[1]))))
+        if vanishes
+            changed = true
+            continue
+        end
+        if same
+            push!(out, summand)
+            continue
+        end
+        changed = true
+        append!(out, summands(TensorExpression(_factor_product(sorted, c))))
     end
+    changed || return exp
     isempty(out) && return zero()
     return TensorExpression(out)
+end
+
+"""
+A factor's canonical slot order inside an operand, by its slots' ends in `outer`, not fresh names.
+"""
+function _rep_by_names(T::TensorSuperType, outer::Vector{TensorSuperType})
+    (T isa OperatorSuperType || isempty(tableaux(T))) && return find_canonical_rep(T)
+    inds = indices(T)
+    n = length(inds)
+    keys = nothing
+    @inbounds for k in 1:n
+        key = _final_key(inds[k], outer)
+        key === nothing && continue
+        keys === nothing && (keys = Tuple{Int,UInt,Int,IndexPair}[(0, UInt(0), 0, p) for p in inds])
+        keys[k] = key
+    end
+    keys === nothing && return find_canonical_rep(T)
+    # a trace, or two slots ending on one index: the plain order
+    @inbounds for a in 1:n, b in a+1:n
+        (inds[a][1] == inds[b][1] || keys[a] == keys[b]) && return find_canonical_rep(T)
+    end
+    byval = sort(inds)
+    named = similar(inds)
+    @inbounds for (j, k) in enumerate(sortperm(keys))
+        named[k] = byval[j]
+    end
+    (s, ord) = find_canonical_rep(T, named)
+    return (s, IndexPair[inds[findfirst(==(q), named)] for q in ord])
+end
+
+"""
+Where slot `p` ends once the metrics and δ's of `outer` are contracted in; `nothing` if none.
+"""
+function _final_key(p::IndexPair, outer::Vector{TensorSuperType})
+    q, from = p, 0
+    for _ in eachindex(outer)
+        next = 0
+        @inbounds for j in eachindex(outer)
+            t = outer[j]
+            (j == from || !(t isa SymMetricSuperType || t isa AntisymMetricSuperType || t isa KroneckerSuperType)) && continue
+            ti = indices(t)
+            length(ti) == 2 || continue
+            if ti[1][1] == q[1]
+                q, next = ti[2], j
+                break
+            elseif ti[2][1] == q[1]
+                q, next = ti[1], j
+                break
+            end
+        end
+        next == 0 && break
+        from = next
+    end
+    from == 0 && return nothing
+    @inbounds for t in outer
+        (t isa OperatorSuperType || t isa SymMetricSuperType || t isa AntisymMetricSuperType || t isa KroneckerSuperType) &&
+            continue
+        ti = indices(t)
+        for s in eachindex(ti)
+            ti[s][1] == q[1] && return (1, _factor_identity(t), _slot_class(_slot_classes(t), s), q)
+        end
+    end
+    return (0, UInt(0), 0, q)
 end
 
 
@@ -1073,7 +1724,8 @@ hard_simplify(T::TensorTerm; kw...) = hard_simplify(TensorExpression(T); kw...)
 hard_simplify(T::TensorSuperType; kw...) = hard_simplify(TensorExpression(T); kw...)
 
 """
-    hard_simplify(TEx; multiterm=false, multiterm_budget=DEFAULT_MULTITERM_BUDGET)
+    hard_simplify(TEx; multiterm=false, multiterm_budget=DEFAULT_MULTITERM_BUDGET,
+                  dimensional=false, findzeros=false, invariants=false)
 
 Merge terms up to symmetry and dummy relabelling, more aggressively than `simplify`.
 
@@ -1081,10 +1733,51 @@ By default only mono-term symmetries are used decided by graph isomorphism. Sett
 tries the Young projector on pairs that survive, which reaches identities spanning several terms
 such as the first Bianchi identity. That test is exponential in the number of symmetric factors,
 so it is opt-in and bounded by `multiterm_budget`; see [`multiterm_equal`](@ref).
+
+Everything `simplify` reduces is reduced too. `dimensional=true` adds the identities of a set's
+dimension (costly), `findzeros=true` the search of [`drop_zeros`](@ref), and `invariants=true`, or
+a named tuple of its keywords, [`invariant_form`](@ref).
 """
 function hard_simplify(TEx::TensorExpression; multiterm::Bool=false,
-    multiterm_budget::Int=DEFAULT_MULTITERM_BUDGET)
-    return hard_merge(sort(collect_terms(TEx)); multiterm, multiterm_budget)
+    multiterm_budget::Int=DEFAULT_MULTITERM_BUDGET, dimensional::Bool=false, findzeros::Bool=false,
+    invariants::Union{Bool,NamedTuple}=false)
+    r = _hard_simplify(TEx, multiterm, multiterm_budget)
+    findzeros && (r = drop_zeros(r))
+    invariants === false || (r = invariant_form(r; (invariants === true ? (;) : invariants)...))
+    return dimensional ? _dimensional_reduce(r) : r
+end
+function _hard_simplify(TEx::TensorExpression, multiterm::Bool, multiterm_budget::Int)
+    # only order partials on one tensor (the graph holds them); rewrite the rest as simplify does
+    function partials_on_tensor(t)
+        t isa PartialDerivative || return false
+        while t isa PartialDerivative
+            t = isTensor(operand(t))
+        end
+        return t !== nothing && !(t isa OperatorSuperType) && !(t isa MatrixSuperType)
+    end
+    rewrites(s) = any(t -> (t isa OperatorSuperType && !partials_on_tensor(t)) || t isa MatrixSuperType || _keeps_levels(t), terms(s[2]))
+    chained(s) = any(t -> t isa PartialDerivative && isTensor(operand(t)) isa PartialDerivative, terms(s[2]))
+    # chains ordered before collect_terms, which reads a pair's level the graph does not
+    exp = collect_terms(_chains_by_signature(TEx, s -> chained(s) && !rewrites(s)))
+    any(s -> rewrites(s) || chained(s), summands(exp)) || return hard_merge(sort(exp); multiterm, multiterm_budget)
+    rich, out = CoeffPair[], CoeffPair[]
+    # hard_merge's zero tests read factors as written, which ordering chains changes
+    vanishes = _tmap(s -> !rewrites(s) && chained(s) && _symmetry_vanishes(s[2], DEFAULT_ZERO_BUDGET), summands(exp))
+    for (k, s) in enumerate(summands(exp))
+        if rewrites(s)
+            push!(rich, s)
+        else
+            vanishes[k] || push!(out, s)
+        end
+    end
+    if !isempty(rich)
+        r = _rewrite(TensorExpression(rich), 4)
+        isZeroTens(r) || append!(out, summands(TensorExpression(r)))
+    end
+    isempty(out) && return zero()
+    # collect_terms merges what the graph cannot hold
+    exp = TensorExpression(out)
+    return hard_merge(sort(isempty(rich) ? exp : collect_terms(exp)); multiterm, multiterm_budget)
 end
 
 """
@@ -1115,36 +1808,37 @@ function hard_merge(TEx::TensorExpression; multiterm::Bool=false,
     # the graph of each kept summand, built once here rather than twice inside every comparison
     gs = Vector{LabeledMultiGraph}(undef, n)
     ivs = Vector{UInt}(undef, n)          # isomorphism-invariant hash of that graph
+    opaque = falses(n)                    # kept without a graph and never compared
     m = 0
+    # each summand's graph, fingerprint and invariant (threaded for a long sum)
+    prep = _tmap(_merge_prep, src)
 
     @inbounds for i in 1:n
         s = src[i]
-        isZero(s[1]) && continue
+        p = prep[i]
+        p === nothing && continue
+        if p === :opaque
+            m += 1; out[m] = s; opaque[m] = true
+            continue
+        end
         t = s[2]
-        # Identically zero: some automorphism of the term sends it to minus itself. The single
-        # transposition test runs first because it is cheap and catches most cases outright; the
-        # general search is only reached when it finds nothing, and is budgeted so a term whose
-        # automorphism group is too large to explore is reported as non-zero rather than guessed.
-        _exchange_vanishes(t) && continue
-        g = construct_tensorterm_graph(t)
-        find_weighted_square(g) && continue
-
-        fp = term_fingerprint(t)
-        iv = graph_invariant(g)
+        g, fp, iv = p::Tuple{LabeledMultiGraph,UInt,UInt}
         found = false
         for k in 1:m
+            opaque[k] && continue
             fps[k] == fp || continue      # cheap reject before the isomorphism search
             ivs[k] == iv || continue      # stronger one, far cheaper than vf2
             # every stored term already failed find_weighted_square above, so both flags are known
             eq, gr = hard_equals_graded(t, out[k][2]; g1=g, g2=gs[k], ws1=false, ws2=false)
             eq || continue
             c = gr * out[k][1] + s[1]
-            if isZero(c)
+            if isZero(c, true)
                 for q in k:(m-1)
                     out[q] = out[q+1]
                     fps[q] = fps[q+1]
-                    gs[q] = gs[q+1]
+                    isassigned(gs, q + 1) && (gs[q] = gs[q+1])
                     ivs[q] = ivs[q+1]
+                    opaque[q] = opaque[q+1]
                 end
                 m -= 1
             else
@@ -1161,10 +1855,24 @@ function hard_merge(TEx::TensorExpression; multiterm::Bool=false,
 
     m == 0 && return zero()
     m < n && resize!(out, m)
-    TEx.summands = out
+    # a new expression, TEx untouched: ≅ passes its own arguments
+    res = TensorExpression(_RAW, out)
     # multi-term symmetries relate whole sums rather than pairs of summands, so the projector runs once over the merged result rather than inside the loop above
-    multiterm && return multiterm_reduce(TEx; budget=multiterm_budget)
-    return TEx
+    multiterm && return multiterm_reduce(res; budget=multiterm_budget)
+    return res
+end
+
+# nothing if zero, :opaque if the graph cannot hold it, else (graph, fingerprint, invariant)
+function _merge_prep(s::CoeffPair)
+    isZero(s[1]) && return nothing
+    t = s[2]
+    # an operand that is no single tensor: kept as is (collect_terms merged these)
+    _graph_models(t) || return :opaque
+    # zero by exchanging two copies, or a symmetric pair on an antisymmetric one; longer: drop_zeros
+    _exchange_vanishes(t) && return nothing
+    g = construct_tensorterm_graph(t)
+    find_weighted_square(g, t) && return nothing
+    return (g, term_fingerprint(t), graph_invariant(g))
 end
 ##############################################################################################
 # Canonical collection: merging summands that differ only by dummy names and factor order
@@ -1206,12 +1914,13 @@ end
 """
 Colour each factor of a monomial by its contraction pattern, so that two terms differing only by
 dummy names and factor order get the same colours.
+Also returns the tie code of [`_break_ties!`](@ref).
 
 The slot table is flattened into parallel arrays and searched by linear scan. A monomial carries a
 few dozen slots at most, and at that size a scan beats a hash map.
 """
 function _contraction_colours(T::TensorTerm, cls=_slot_classes(T), orient=nothing,
-                              ind=Vector{IndexPair}[indices(t) for t in terms(T)], flat=_flat_slots(ind))
+                              ind=Vector{IndexPair}[indices(t) for t in terms(T)], flat=_flat_slots(ind), leaves=nothing)
     ts = terms(T)
     n = length(ts)
     off, uid, fac = flat
@@ -1229,11 +1938,19 @@ function _contraction_colours(T::TensorTerm, cls=_slot_classes(T), orient=nothin
         live[k] = !isLightcone(idxo)
     end
 
-    # occurrences of each index, and the other end when there are exactly two
+    # each index's count and other end; a uid bit seen once means one occurrence
     cnt = zeros(Int, S)
     partner = zeros(Int, S)
+    seenb, dupb = UInt64(0), UInt64(0)
     @inbounds for k in 1:S
         live[k] || continue
+        b = UInt64(1) << (uid[k] & 63)
+        dupb |= seenb & b
+        seenb |= b
+    end
+    @inbounds for k in 1:S
+        live[k] || continue
+        dupb & (UInt64(1) << (uid[k] & 63)) == 0 && (cnt[k] = 1; continue)
         c = 0
         other = 0
         for j in 1:S
@@ -1259,8 +1976,16 @@ function _contraction_colours(T::TensorTerm, cls=_slot_classes(T), orient=nothin
     #slots are told apart by symmetry class, not position, and summed, so that a colour does not depend
     #on the order of slots a symmetry exchanges. Each slot's part is mixed by an outer hash before it is summed
     col = Vector{UInt}(undef, n)
+    dums = nothing
     @inbounds for i in 1:n
         h = hash(name(ts[i]), hash(length(ind[i])))::UInt     # pin type for performance
+        if ts[i] isa OperatorSuperType
+            # an operator coloured by its operand too, as the signature reads it
+            dums === nothing && (dums = dummy_uids(T))
+            okey = _sig_factor!(UInt64[], ts[i], Dict{UInt64,UInt64}(), dums, nothing, orient,
+                                orient === nothing ? nothing : UInt64[], orient === nothing ? nothing : Ref(1))
+            h = hash(okey, h)
+        end
         for s in eachindex(ind[i])
             k = off[i] + s
             if !dum[k]
@@ -1275,11 +2000,28 @@ function _contraction_colours(T::TensorTerm, cls=_slot_classes(T), orient=nothin
     newcol = Vector{UInt}(undef, n)
     buf = Vector{UInt}(undef, n)
     _refine_colours!(col, newcol, buf, off, nbr, edge)
-    #tie breaking
     joined = falses(n)
     @inbounds for k in 1:S
         nbr[k] != 0 && (joined[fac[k]] = true)
     end
+    tie = _break_ties!(col, joined, off, nbr, edge, newcol, buf, leaves)
+    if leaves !== nothing && length(leaves) > _TIE_LEAVES
+        # too many leaves: break ties by position from the first choice
+        empty!(leaves)
+        _break_ties!(col, joined, off, nbr, edge, newcol, buf)
+    end
+    return col, tie
+end
+
+"""The most colourings [`_break_ties!`](@ref) collects for one term before falling back to the first choice."""
+const _TIE_LEAVES = 720
+
+"""
+Break refinement's ties (each choice into `leaves` if given); 0, or a tie hash equal terms share.
+"""
+function _break_ties!(col, joined, off, nbr, edge, newcol, buf, leaves=nothing)
+    n = length(col)
+    tie = UInt(0)
     @inbounds while true
         v, cv = 0, typemax(UInt)
         for i in 1:n
@@ -1290,7 +2032,10 @@ function _contraction_colours(T::TensorTerm, cls=_slot_classes(T), orient=nothin
                 break
             end
         end
-        v == 0 && break
+        if v == 0
+            leaves === nothing || push!(leaves, copy(col))
+            return tie
+        end
         if (prs = _closed_pairs(cv, col, joined, off, nbr)) !== nothing
             numbered = length(prs) > 1 && prs[1][2] != 0
             for k in eachindex(prs)
@@ -1301,10 +2046,27 @@ function _contraction_colours(T::TensorTerm, cls=_slot_classes(T), orient=nothin
             end
             continue
         end
-        col[v] = hash(col[v], 0x9e3779b97f4a7c15)
-        _refine_colours!(col, newcol, buf, off, nbr, edge)
+        if tie == 0
+            for i in 1:n
+                tie += hash(col[i])          #summed, so the order of factors does not matter
+            end
+            tie |= 1
+        end
+        if leaves === nothing
+            col[v] = hash(col[v], 0x9e3779b97f4a7c15)
+            _refine_colours!(col, newcol, buf, off, nbr, edge)
+            continue
+        end
+        for c in v:n                         #v is the first of its cell
+            (joined[c] && col[c] == cv) || continue
+            c2 = copy(col)
+            c2[c] = hash(c2[c], 0x9e3779b97f4a7c15)
+            _refine_colours!(c2, newcol, buf, off, nbr, edge)
+            _break_ties!(c2, copy(joined), off, nbr, edge, newcol, buf, leaves)
+            length(leaves) > _TIE_LEAVES && break
+        end
+        return tie
     end
-    return col
 end
 
 function _closed_pairs(cv, col, joined, off, nbr)
@@ -1379,8 +2141,11 @@ those iterations is wasted.
 """
 function _graded_perm_sign(ts, perm)
     odd = Int[]
+    nmat = 0
     @inbounds for i in eachindex(ts)
-        grading(ts[i]) == 1 && push!(odd, i)
+        grading(ts[i]) == 1 || continue
+        push!(odd, i)
+        _matrix_valued(ts[i]) && (nmat += 1)
     end
     length(odd) < 2 && return 1
 
@@ -1390,7 +2155,10 @@ function _graded_perm_sign(ts, perm)
     end
     s = 0
     @inbounds for a in eachindex(odd), b in (a+1):length(odd)
-        newpos[odd[a]] > newpos[odd[b]] && (s += 1)
+        newpos[odd[a]] > newpos[odd[b]] || continue
+        # matrices are exchanged by their registered relation only
+        nmat >= 2 && _matrix_valued(ts[odd[a]]) && _matrix_valued(ts[odd[b]]) && continue
+        s += 1
     end
     return iseven(s) ? 1 : -1
 end
@@ -1405,7 +2173,7 @@ job rather than ours.
 function _freely_reorderable(ts)
     nmat = 0
     @inbounds for t in ts
-        t isa MatrixSuperType && (nmat += 1)
+        _matrix_valued(t) && (nmat += 1)
     end
     nmat <= 1 && return true                 # a commutator needs two matrices
     @inbounds for i in eachindex(ts), j in (i+1):length(ts)
@@ -1415,52 +2183,25 @@ function _freely_reorderable(ts)
 end
 
 """
-    canonical_form(T::TensorTerm) -> (sign, term)
-
-Normalise `T` by reordering commuting factors and renaming dummy indices, such that
-`sign * term == T`.
-"""
-function canonical_form(T::TensorTerm)
-    ts = terms(T)
-    n = length(ts)
-    n <= 1 && return (1, rename_dummies(T))
-    _freely_reorderable(ts) || return (1, rename_dummies(T))
-    col = _contraction_colours(T)
-    perm = collect(1:n)
-    sort!(perm, by=i -> (col[i], i))       # ties keep source order, so this is deterministic
-    if perm == 1:n
-        return (1, rename_dummies(T))
-    end
-    sgn = _graded_perm_sign(ts, perm)
-    reordered = TensorTerm(TensorSuperType[ts[p] for p in perm])
-    return (sgn, rename_dummies(reordered))
-end
-
-"""
-The exchange sign of any two slots of `t`: `-1` totally antisymmetric, `+1` totally symmetric, and
-`0` for anything else. Mixed (Young) symmetry has no single exchange sign, so those factors carry
-no symmetry step.
-"""
-function _exchange_sign(t::TensorSuperType)
-    length(indices(t)) < 2 && return 0
-    isAntisymmetric(t) && return -1
-    isSymmetric(t) && return 1
-    return 0
-end
-
-"""
 Whether two factors are copies of the same tensor.
 
 The `TensorData` uid screens pairs cheaply, but a match still falls through to the full structural
 comparison. Non-matching pairs (almost all of them) exit on the uid, so the exact comparison runs
 only for pairs that were going to be examined anyway.
 
-Operators carry their own data block, so they skip the uid and go straight to the fields.
+Operators carry their own data block, so they skip the uid and go straight to the fields and their
+operands.
 """
 function _same_tensor_kind(a::TensorSuperType, b::TensorSuperType)
     typeof(a) === typeof(b) || return false
     if !(a isa OperatorSuperType) && !(b isa OperatorSuperType)
         data(a).uid == data(b).uid || return false
+    else
+        # operators: single-term operands, same coefficient, matching factors
+        A, B = operand(a), operand(b)
+        (singleterm(A) && singleterm(B) && isequal(first_coef(A), first_coef(B))) || return false
+        ta, tb = terms(first_summand(A)), terms(first_summand(B))
+        (length(ta) == length(tb) && all(k -> _same_tensor_kind(ta[k], tb[k]), eachindex(ta))) || return false
     end
     return name(a) == name(b) && labels(a) == labels(b) &&
            tableaux(a) == tableaux(b) && function_of(a) == function_of(b) &&
@@ -1470,6 +2211,21 @@ end
 "Sentinel for an index the endpoint table has not seen; count 0 is never a dummy."
 const _NO_ENDS = (0, 0, 0, 0, 0)
 
+# (count, factor1, slot1, factor2, slot2) of uid u among the slots; count saturates at 3
+function _index_ends(inds, off, u::UInt64)
+    e = _NO_ENDS
+    i = 1
+    @inbounds for p in eachindex(inds)
+        inds[p][1].uid == u || continue
+        while off[i+1] < p
+            i += 1
+        end
+        k = p - off[i]
+        e = e[1] == 0 ? (1, i, k, 0, 0) : e[1] == 1 ? (2, e[2], e[3], i, k) : (3, e[2], e[3], e[4], e[5])
+    end
+    return e
+end
+
 """
     _exchange_vanishes(tt) -> Bool
 
@@ -1477,34 +2233,26 @@ True when exchanging two copies of one tensor maps the term to minus itself, for
 
 Exchanging two rank-`r` factors is `r` transpositions at once, one per slot, so it is a symmetry of
 the term only if *every* slot closes a cycle: the dummies in slot `k` of the two factors must land
-on the same partner factor, in two slots that partner relates by a symmetry. Each closed slot
-contributes that symmetry's sign, and the exchange costs `(-1)^grading` on top. The term vanishes
-when the product is `-1`.
+on the same partner factor, in two slots that partner relates by a symmetry, or join the two (at
+the metric's sign). The term vanishes when the product of signs, `(-1)^grading` too, is `-1`.
 """
 function _exchange_vanishes(tt::TensorTerm)
     ts = terms(tt)
     n = length(ts)
     n < 2 && return false
 
-    # Endpoints of every index, packed as (count, factor1, slot1, factor2, slot2). A dummy has
-    # exactly two and a free index one, so the whole record fits in a tuple, which the Dict stores
-    # inline. The count saturates at 3, meaning "more than two", which is not a dummy either way.
-    nslots = 0
-    @inbounds for t in ts
-        nslots += length(indices(t))
-    end
-    ends = Dict{UInt64,NTuple{5,Int}}()
-    sizehint!(ends, nslots)
-    @inbounds for i in 1:n, (k, (idx, _)) in enumerate(indices(ts[i]))
-        e = get(ends, idx.uid, _NO_ENDS)
-        ends[idx.uid] = e[1] == 0 ? (1, i, k, 0, 0) :
-                        e[1] == 1 ? (2, e[2], e[3], i, k) :
-                        (3, e[2], e[3], e[4], e[5])
+    # index ends scanned on demand (`_index_ends`): cheaper than a table at a few dozen slots
+    inds = indices(tt)
+    off = Vector{Int}(undef, n + 1)
+    off[1] = 0
+    @inbounds for i in 1:n
+        off[i+1] = off[i] + length(indices(ts[i]))
     end
 
+    orient = nothing                  # dummy pairs whose ends may swap levels, found when first needed
     @inbounds for i in 1:(n-1), j in (i+1):n
-        ri = length(indices(ts[i]))
-        ri == length(indices(ts[j])) || continue
+        ri = off[i+1] - off[i]
+        ri == off[j+1] - off[j] || continue
         ri == 0 && continue
         _same_tensor_kind(ts[i], ts[j]) || continue
         grading(ts[i]) == grading(ts[j]) || continue
@@ -1522,13 +2270,21 @@ function _exchange_vanishes(tt::TensorTerm)
         total = iseven(grading(ts[i])) ? 1 : -1
         ok = true
         for k in 1:ri
-            # the two factors must agree on index level slot by slot: swapping an upper index for
-            # a lower one is not a relabelling, so such a pair is not exchangeable at all
-            indices(ts[i])[k][2] == indices(ts[j])[k][2] || (ok=false; break)
-            u = indices(ts[i])[k][1].uid
-            v = indices(ts[j])[k][1].uid
-            eu = get(ends, u, _NO_ENDS)
-            ev = get(ends, v, _NO_ENDS)
+            si, sj = inds[off[i]+k], inds[off[j]+k]
+            u = si[1].uid
+            v = sj[1].uid
+            if u == v
+                # contracted with each other: the swap turns the pair over, at the metric's sign
+                orient === nothing && (orient = something(_orientable_dummies(ts, dummy_uids(tt)), UInt64[]))
+                m = u in orient ? _pair_flip_sign(si[1].index_set) : 0
+                m == 0 && (ok=false; break)
+                total *= m
+                continue
+            end
+            # else levels must match: an upper for a lower is no relabelling
+            si[2] == sj[2] || (ok=false; break)
+            eu = _index_ends(inds, off, u)
+            ev = _index_ends(inds, off, v)
             # both must be dummies: a free index cannot be relabelled. A count other than 2 covers
             # the absent case too, so no separate nothing check is needed
             (eu[1] != 2 || ev[1] != 2) && (ok=false; break)
@@ -1536,8 +2292,8 @@ function _exchange_vanishes(tt::TensorTerm)
             pv = (ev[2] == j && ev[3] == k) ? (ev[4], ev[5]) : (ev[2], ev[3])
             pu[1] == pv[1] || (ok=false; break)      # must land on the same partner factor
             (pu[1] == i || pu[1] == j) && (ok=false; break)   # partner is one of the pair
-            part = ts[pu[1]]
-            sgn = isAntisymmetric(part) ? -1 : isSymmetric(part) ? 1 : 0
+            # the partner's sign for swapping those slots (a partial symmetry counts, as F^{ab}_c)
+            sgn = _exchange_sign(tableaux(ts[pu[1]]), minmax(pu[2], pv[2])...)
             sgn == 0 && (ok=false; break)            # partner relates those slots by no symmetry
             total *= sgn
         end
@@ -1554,14 +2310,36 @@ Whatever a factor is told apart by that its shared `TensorData` does not hold.
 _extra_identity(::TensorSuperType) = nothing
 
 """
+Whether two operators match apart from indices and operands.
+"""
+_same_identity(a, b) = typeof(a) == typeof(b) && name(a) == name(b) && labels(a) == labels(b) &&
+                       _extra_identity(a) == _extra_identity(b)
+
+"""
 Identity of a factor for signature purposes: everything about it except its indices.
 
 Keyed on the shared `TensorData`'s content `uid`, not on `objectid`: ~75x cheaper to compare, since `objectid` on an
 immutable struct recomputes over the fields every call.
 """
-_factor_identity(t::TensorSuperType) =
-    t isa OperatorSuperType ? hash(name(t)) :
-    hash(_extra_identity(t), hash(typeof(t), data(t).uid))
+function _factor_identity(t::TensorSuperType)::UInt  #return type pinned for performance
+    t isa OperatorSuperType || return hash(_extra_identity(t), hash(nameof(typeof(t)), data(t).uid))
+    h = hash(name(t), hash(nameof(typeof(t))))
+    ls = labels(t)
+    isempty(ls) || (h = hash(ls, h))                #operators with different labels are different
+    # a derivative's coordinates, typed for performance
+    t isa Union{PartialDerivative,Derivative} && return _identity_hash(t.coord, h)
+    ex = _extra_identity(t)
+    ex === nothing && return h
+    return ex isa Vector{Coordinate} ? _identity_hash(ex, h) : hash(ex, h)
+end
+
+# coordinates hashed by name only, for performance
+function _identity_hash(ex::Vector{Coordinate}, h::UInt)
+    for c in ex
+        h = hash(c.name, h)
+    end
+    return h
+end
 
 """
 Emit the slot codes for one index vector.
@@ -1574,10 +2352,10 @@ function _sig_slots!(key::Vector{UInt64}, ti::Vector{IndexPair},
         level = UInt64(pos.position)
         if u in dums
             reorients = orient !== nothing && u in orient
-            first_seen = reorients && !haskey(dummyno, u)
             #numbered on first appearance, and the set goes in with the number, since a trace over
             #one set is not a trace over another; tagged so it cannot alias a uid
             code = get(dummyno, u, UInt64(0))        #a code is never 0, carrying the tag
+            first_seen = reorients && code == 0
             if code == 0
                 code = hash(idx.index_set.name, UInt64(length(dummyno) + 1)) | 0x8000_0000_0000_0000
                 dummyno[u] = code
@@ -1603,8 +2381,9 @@ end
 """
 The dummies of a term whose pair the canonical signature may read raised end first, exchanging the
 levels of both ends at the cost of the metric's exchange sign.
+With `own`, a derivative's own index over an antisymmetric form too, as the term graph reads it.
 """
-function _orientable_dummies(ts::Vector{TensorSuperType}, dums::Set{UInt64})
+function _orientable_dummies(ts::Vector{TensorSuperType}, dums::Set{UInt64}, own::Bool=false)
     isempty(dums) && return nothing
     seen = sizehint!(UInt64[], 2 * length(dums))      #eligible occurrences; a term has few dummies
     sets = sizehint!(IndexSet[], 2 * length(dums))
@@ -1627,7 +2406,7 @@ function _orientable_dummies(ts::Vector{TensorSuperType}, dums::Set{UInt64})
             lastS, sym = S, mt !== nothing && mt <: SymMetricSuperType
             anti = !sym && mt !== nothing && mt <: AntisymMetricSuperType
         end
-        (sym || (anti && !symonly[j] && !symonly[k])) || continue
+        (sym || (anti && (own || (!symonly[j] && !symonly[k])))) || continue
         out === nothing && (out = UInt64[])
         push!(out, u)
     end
@@ -1659,10 +2438,12 @@ function _eligible_slots!(seen::Vector{UInt64}, sets::Vector{IndexSet}, symonly:
         push!(sets, idx.index_set)
         push!(symonly, isop)
     end
-    #the operand's own occurrences, rather than the copies of them the derivative exposes
+    # the operand's own occurrences; none for several summands (their pairs are their own)
     if isop
+        s = summands(operand(t))
+        length(s) == 1 || return seen
         inner = (encl..., t)
-        for (_, tt) in summands(operand(t)), f in terms(tt)
+        for f in terms(s[1][2])
             _eligible_slots!(seen, sets, symonly, f, dums, inner)
         end
     end
@@ -1671,19 +2452,25 @@ end
 
 #the classes of a tensor whose one tableau, a single row or column, holds every slot in order, as a
 #SymmetricTensor's does: shared between all such tensors of a rank, and only ever read
-const _WHOLE_CLASS_CACHE = Dict{Tuple{Int,Int},Tuple{Vector{Int},Vector{Int}}}()
+# filled at build time so threads may share it; rarer ranks are built per call
+const _WHOLE_CLASS_CACHE = Dict{Tuple{Int,Int},Tuple{Vector{Int},Vector{Int}}}(
+    (n, k) => (ones(Int, n), fill(k, n)) for n in 2:64 for k in (1, -1))
 
 function _slot_classes(t::TensorSuperType)
     t isa OperatorSuperType && return nothing
-    tabs = tableaux(t)
+    return _tableau_classes(tableaux(t), length(indices(t)))
+end
+
+# slot classes the tableaux make of n slots (an operator's own too)
+function _tableau_classes(tabs, n::Int)
     isempty(tabs) && return nothing           #`nothing` overall when every slot is its own class
-    n = length(indices(t))
     if length(tabs) == 1 && n >= 2
         tab1 = first(tabs)
         sl1, rl1 = tab1.index_assignment, tab1.row_lengths
         k1 = length(rl1) == 1 ? 1 : all(==(1), rl1) ? -1 : 0
         if k1 != 0 && length(sl1) == n && all(i -> @inbounds(sl1[i] == i), 1:n)
-            return get!(() -> (ones(Int, n), fill(k1, n)), _WHOLE_CLASS_CACHE, (n, k1))
+            c = get(_WHOLE_CLASS_CACHE, (n, k1), nothing)
+            return c === nothing ? (ones(Int, n), fill(k1, n)) : c
         end
     end
     #plain loops and concrete types: this runs per factor. Built at the first tableau that makes a class
@@ -1713,6 +2500,35 @@ _slot_classes(T::TensorTerm) = Union{Nothing,Tuple{Vector{Int},Vector{Int}}}[_sl
 _slot_class(c, s) = c === nothing ? s : c[1][s]
 
 """
+A coefficient's hash, the same in every Julia build (Symbolics mixes in hash(Real), which is not).
+"""
+function _stable_hash(c, h::UInt=zero(UInt))::UInt
+    c isa Union{Int,Rational{Int}} && return hash(c, h)
+    if c isa Complex
+        real(c) isa Union{Symbolics.Num,SymbolicUtils.BasicSymbolic} || return hash(c, h)
+        return _stable_hash(imag(c), _stable_hash(real(c), hash(0x636f6d706c6578, h)))
+    end
+    c isa Union{Symbolics.Num,SymbolicUtils.BasicSymbolic} || return hash(c, h)
+    x = _unwrapnum(Symbolics.unwrap(c))
+    x isa SymbolicUtils.BasicSymbolic || return hash(x, h)
+    SymbolicUtils.iscall(x) || return hash(string(SymbolicUtils.getname(x)), h)
+    op = SymbolicUtils.operation(x)
+    hop = op isa SymbolicUtils.BasicSymbolic ? _stable_hash(op) : hash(op isa Function ? string(nameof(op)) : string(op))
+    if op === (+) || op === (*)
+        acc = zero(UInt)
+        for a in SymbolicUtils.arguments(x)
+            acc += _stable_hash(a)
+        end
+        return hash(acc, hash(hop, h))
+    end
+    h = hash(hop, h)
+    for a in SymbolicUtils.arguments(x)
+        h = _stable_hash(a, h)
+    end
+    return h
+end
+
+"""
 Append one factor's contribution to a canonical signature.
 
 Free indices contribute their uid; dummies contribute their set and a sequence number assigned on
@@ -1725,10 +2541,21 @@ function _sig_factor!(key::Vector{UInt64}, t::TensorSuperType,
     push!(key, _factor_identity(t))
     _sig_slots!(key, indices(t), dummyno, dums, orient, flipped, fsgn, order)
     if t isa OperatorSuperType
-        for (c, tt) in summands(operand(t))
-            push!(key, hash(c))
+        for (k, (c, tt)) in enumerate(summands(operand(t)))
+            push!(key, _stable_hash(c))
+            # number the summand's own pairs too: the term's indices come from one summand only
+            d = length(indices(tt)) < 2 ? dums : _with_own_dummies(dums, tt)
+            # a later summand's pair is not reoriented with a term pair of its name
+            o, fl = orient, flipped
+            if k > 1 && orient !== nothing
+                own = dummy_uids(tt)
+                if any(in(own), orient)
+                    o = filter(!in(own), orient)
+                    fl = filter(!in(own), flipped)
+                end
+            end
             for u in terms(tt)
-                _sig_factor!(key, u, dummyno, dums, nothing, orient, flipped, fsgn)
+                _sig_factor!(key, u, dummyno, d, nothing, o, fl, fsgn)
             end
             push!(key, 0xFFFF_FFFF_FFFF_FFFF)               # summand separator
         end
@@ -1736,29 +2563,57 @@ function _sig_factor!(key::Vector{UInt64}, t::TensorSuperType,
     return key
 end
 
-"""
-    canonical_signature(T::TensorTerm) -> (sign, key)
+"""`dums` together with the dummies of `tt`, or `dums` itself if it already holds them all."""
+function _with_own_dummies(dums::Set{UInt64}, tt::TensorTerm)
+    own = dummy_uids(tt)
+    all(in(dums), own) && return dums
+    return union(dums, own)
+end
 
-A key such that two terms share it exactly when they are equal up to dummy renaming and the
-ordering of commuting factors, with `sign * (term with key) == T`.
 """
-function canonical_signature(T::TensorTerm)
+    canonical_signature(T::TensorTerm, search=false) -> (sign, key, tie)
+
+A key such that two terms share it only when they are equal up to dummy renaming and the ordering
+of commuting factors, with `sign * (term with key) == T`.
+A tie broken by position gives a nonzero `tie`, which equal terms share; `search` tries each choice,
+and `sign` is 0 for a term that is its own negative.
+"""
+function canonical_signature(T::TensorTerm, search::Bool=false)
     ts = terms(T)
     n = length(ts)
     classes = _slot_classes(T)
     dums = dummy_uids(T)
     inds = Vector{IndexPair}[indices(t) for t in ts]      #once, concretely typed, for every pass below
     orient = _orientable_dummies(ts, dums)
-    flipped, fsgn = orient === nothing ? (nothing, nothing) : (UInt64[], Ref(1))
     perm = collect(1:n)
-    sgn = 1
-    flat = nothing
-    if n > 1 && _freely_reorderable(ts)
-        flat = _flat_slots(inds)
-        col = _contraction_colours(T, classes, orient, inds, flat)
+    (n > 1 && _freely_reorderable(ts)) || return (_signature_key(ts, perm, classes, dums, inds, orient)..., UInt(0))
+    flat = _flat_slots(inds)
+    leaves = search ? Vector{UInt}[] : nothing
+    col, tie = _contraction_colours(T, classes, orient, inds, flat, leaves)
+    if !search || isempty(leaves)
         sort!(perm, by=i -> (col[i], i))
-        perm == 1:n || (sgn = _graded_perm_sign(ts, perm))
+        return (_signature_key(ts, perm, classes, dums, inds, orient, flat)..., tie)
     end
+    bs, bk = 0, UInt64[]
+    for (j, l) in enumerate(leaves)
+        sort!(perm, by=i -> (l[i], i))
+        s, k = _signature_key(ts, perm, classes, dums, inds, orient, flat)
+        if j == 1 || k < bk
+            bs, bk = s, k
+        elseif k == bk && s != bs
+            bs = 0
+        end
+    end
+    return (bs, bk, tie)
+end
+
+"""
+[`canonical_signature`](@ref)'s key and sign for the factor order `perm`.
+"""
+function _signature_key(ts, perm, classes, dums, inds, orient, flat=nothing)
+    n = length(ts)
+    flipped, fsgn = orient === nothing ? (nothing, nothing) : (UInt64[], Ref(1))
+    sgn = perm == 1:n ? 1 : _graded_perm_sign(ts, perm)
     dummyno = Dict{UInt64,UInt64}()
     key = UInt64[]
     sizehint!(key, n + 2 * sum(t -> length(indices(t)), ts; init=0))
@@ -1849,7 +2704,7 @@ end
 Collect summands that are equal up to dummy index naming and the ordering of commuting factors.
 
 Groups by [`canonical_signature`](@ref) and merges on exact key equality, so no pair of terms is
-ever compared structurally.
+ever compared structurally. Terms tied by position are keyed again, searching every choice.
 """
 function collect_terms(TEx::TensorExpression)
     s = summands(TEx)
@@ -1860,12 +2715,15 @@ function collect_terms(TEx::TensorExpression)
     sizehint!(out, n)
     keys = Vector{Vector{UInt64}}()
     signs = Int[]
+    ties = nothing                  # allocated at the first tie
     buckets = Dict{UInt64,Vector{Int}}()
-    fps = UInt[sum(t -> hash(_factor_identity(t)), terms(tt); init=UInt(0)) for (_, tt) in s]
+    fps = _tmap(p -> sum(t -> hash(_factor_identity(t)), terms(p[2]); init=UInt(0)), s)
     seen = Dict{UInt,Int}()
     for f in fps
         seen[f] = get(seen, f, 0) + 1
     end
+    # keyed per summand (threaded for a long sum), merged below in order
+    sigs = _tmap(i -> (isZero(s[i][1]) || seen[fps[i]] == 1) ? nothing : canonical_signature(s[i][2]), eachindex(s))
 
     for (i, (coef, tt)) in enumerate(s)
         isZero(coef) && continue
@@ -1873,16 +2731,18 @@ function collect_terms(TEx::TensorExpression)
             push!(out, CoeffPair(coef, tt))
             push!(keys, UInt64[])
             push!(signs, 1)
+            ties === nothing || push!(ties, UInt(0))
             continue
         end
-        sgn, key = canonical_signature(tt)
+        sgn, key, tie = sigs[i]::Tuple{Int,Vector{UInt64},UInt}
         h = hash(key)
         bk = get!(() -> Int[], buckets, h)
         found = false
         for k in bk
             if keys[k] == key
                 # both sit over the same canonical term; re-express this one against that rep
-                out[k] = CoeffPair(out[k][1] + coef * sgn * signs[k], out[k][2])
+                nc = out[k][1] + coef * sgn * signs[k]
+                out[k] = CoeffPair(isZero(nc, true) ? 0 : nc, out[k][2])
                 found = true
                 break
             end
@@ -1891,13 +2751,49 @@ function collect_terms(TEx::TensorExpression)
             push!(out, CoeffPair(coef, tt))
             push!(keys, key)
             push!(signs, sgn)
+            if ties !== nothing
+                push!(ties, tie)
+            elseif tie != 0
+                ties = sizehint!(zeros(UInt, length(out)), n)
+                ties[end] = tie
+            end
             push!(bk, length(out))
         end
     end
+    ties !== nothing && count(!iszero, ties) > 1 && _merge_ties!(out, ties)
 
     filter!(p -> !isZero(p[1]), out)
     isempty(out) && return zero()
     return TensorExpression(_RAW, out)
+end
+
+"""
+[`collect_terms`](@ref)' second pass: summands sharing a tie code keyed with search and merged.
+"""
+function _merge_ties!(out::Vector{CoeffPair}, ties::Vector{UInt})
+    cnt = Dict{UInt,Int}()
+    for k in eachindex(out)
+        (ties[k] != 0 && !isZero(out[k][1])) && (cnt[ties[k]] = get(cnt, ties[k], 0) + 1)
+    end
+    reps = Dict{Vector{UInt64},Tuple{Int,Int}}()            #a searched key's first summand, and its sign
+    for k in eachindex(out)
+        (ties[k] != 0 && get(cnt, ties[k], 0) > 1 && !isZero(out[k][1])) || continue
+        sgn, key, _ = canonical_signature(out[k][2], true)
+        if sgn == 0                                         #the term is its own negative
+            out[k] = CoeffPair(0, out[k][2])
+            continue
+        end
+        r = get(reps, key, nothing)
+        if r === nothing
+            reps[key] = (k, sgn)
+        else
+            j, sj = r
+            nc = out[j][1] + out[k][1] * sgn * sj
+            out[j] = CoeffPair(isZero(nc, true) ? 0 : nc, out[j][2])
+            out[k] = CoeffPair(0, out[k][2])
+        end
+    end
+    return out
 end
 
 """Two summands, both coefficient 1: merge if the terms are equal. Cannot produce a zero coefficient."""
@@ -1913,7 +2809,7 @@ function _insert_merged(v::Vector{CoeffPair}, c, t::TensorTerm)
     @inbounds for i in eachindex(v)
         if v[i][2] == t
             nc = v[i][1] + c
-            if isZero(nc)
+            if isZero(nc, true)
                 deleteat!(v, i)
                 isempty(v) && return zero()
             else
@@ -1991,7 +2887,7 @@ function merge_sum(TEx::TensorExpression)
             for k in 1:m
                 if out[k][2] == t
                     c = out[k][1] + s[1]
-                    if isZero(c)
+                    if isZero(c, true)
                         for q in k:(m-1)
                             ;
                             out[q] = out[q+1];
@@ -2023,8 +2919,9 @@ function merge_sum(TEx::TensorExpression)
             for k in get(buckets, h, _EMPTY_IDX)
                 if out[k][2] == t
                     c = out[k][1] + s[1]
-                    out[k] = CoeffPair(c, t)
-                    isZero(c) && (ncancelled += 1)
+                    z = isZero(c, true)
+                    out[k] = CoeffPair(z ? 0 : c, t)
+                    z && (ncancelled += 1)
                     found = true;
                     break
                 end
@@ -2069,17 +2966,14 @@ function _sym_bucket_key(T::TensorSuperType)
     return hash(x, h)
 end
 
+# TEx is only read: it may be the shared zero() or held by the caller
 function merge_sum_syms(TEx::TensorExpression)
-    out = filter!(x -> !isZero(x[1]), TEx.summands) #removes 0 coefficnets
-    if isempty(out)
-        return zero()
-    end
-    TEx.summands = out
     new_merged = CoeffPair[]
     exact = Dict{UInt,Vector{Int}}()
     symb = Dict{UInt,Vector{Int}}()
 
     for summand in TEx.summands
+        isZero(summand[1]) && continue
         t = summand[2]
         found = false
 
@@ -2112,9 +3006,8 @@ function merge_sum_syms(TEx::TensorExpression)
         end
     end
 
-    TEx.summands = new_merged
-    TEx.summands = filter!(x -> !isZero(x[1]), TEx.summands)
-    return isempty(TEx.summands) ? zero() : TEx
+    filter!(x -> !isZero(x[1]), new_merged)
+    return isempty(new_merged) ? zero() : TensorExpression(_RAW, new_merged)
 end
 
 
@@ -2123,15 +3016,16 @@ end
 
 # printing and display
 
-function Base.show(io::IO, T::TensorSuperType)
+# compiled once for any stream and factor
+function Base.show(@nospecialize(io::IO), @nospecialize(T::TensorSuperType))
     print(io, tens2str(T))
 end
 #for future use with bras and kets to hijack the rendering
-function show_factor(io::IO, T::TensorSuperType, pos::Int64, TT::TensorTerm)
+function show_factor(@nospecialize(io::IO), @nospecialize(T::TensorSuperType), pos::Int64, TT::TensorTerm)
     show(io, T)
 end
 
-function Base.show(io::IO, T::TensorTerm)
+function Base.show(@nospecialize(io::IO), T::TensorTerm)
     for tens in 1:length(terms(T))
         show_factor(io, terms(T)[tens], tens, T)
     end
@@ -2151,8 +3045,10 @@ function _num_sym(x)
             isempty(syms) ? nothing : length(syms) == 1 ? syms[1] : *(syms...))
 end
 
-"""The terms of `x` as a sum: its arguments if it is one, none if it is zero, else `x` alone."""
-_addends(x) = SymbolicUtils.isadd(x) ? _unwrapnum.(SymbolicUtils.arguments(x)) : isequal(x, 0) ? () : (x,)
+"""The terms of `x` as a sum: its arguments if it is one, none if it is zero, else `x` alone. In
+SymbolicUtils' canonical order: `arguments` gives a sum's terms in the order of its dictionary,
+which follows hashes that differ between Julia builds."""
+_addends(x) = SymbolicUtils.isadd(x) ? _unwrapnum.(SymbolicUtils.sorted_arguments(x)) : isequal(x, 0) ? () : (x,)
 
 """The terms of a sum, already rendered, joined with each one's sign as the operator between."""
 function _join_terms(parts)
@@ -2193,7 +3089,8 @@ function coef_string(c, T::TensorExpression; drop_unit::Bool=true)
         return "(" * _real_string(re) * (ip < 0 ? " - " : " + ") * mag * ")"
     end
     try
-        args = _unwrapnum.(SymbolicUtils.arguments(c))
+        # in canonical order, the same in every Julia build (see _addends)
+        args = _unwrapnum.(SymbolicUtils.sorted_arguments(c))
         op = SymbolicUtils.operation(c)
         op === (+) && return "(" * _join_terms([coef_string(a, T; drop_unit=false) for a in args]) * ")"
         op === (*) && return _scaled_string(_num_sym(c)..., T)
@@ -2216,16 +3113,17 @@ function coef_string(c, T::TensorExpression; drop_unit::Bool=true)
     end
     return string(c)
 end
-function Base.show(io::IO, T::TensorExpression)
+function Base.show(@nospecialize(io::IO), T::TensorExpression)
     summandss = summands(T)
     n = length(summandss)
     isempty(summandss) && return print(io, "0")
-    cs = coef_string(summandss[1][1], T)
+    # a unit coefficient is not printed, except on a constant summand
+    cs = coef_string(summandss[1][1], T; drop_unit=!isempty(terms(summandss[1][2])))
     for (i, tens) in enumerate(summandss)
         print(io, cs)
         print(io, tens[2])
         if i < n
-            cs = coef_string(summandss[i+1][1], T)
+            cs = coef_string(summandss[i+1][1], T; drop_unit=!isempty(terms(summandss[i+1][2])))
             if !startswith(cs, "-")
                 print(io, "+")
             end
@@ -2243,17 +3141,23 @@ end
 Base.sort(T::TensorSuperType) = sort(TensorExpression(T))
 function Base.sort(TEx::TensorExpression)::TensorExpression
     isZeroTens(TEx) && return zero()
+    # each summand sorted on its own (threaded for a long sum)
+    parts = _tmap(_sort_summand, TEx.summands)
     out = CoeffPair[]
     sizehint!(out, length(TEx.summands))
-    for summand in TEx.summands
-        coeff = summand[1]
-        (fac, new_terms) = _sort_factor_indices(summand[2])
-        fac == 0 && continue
-        (fac2, expout) = bubble_sort_with_grading!(new_terms)
-        append!(out, summands((coeff * fac) * expout))
+    for p in parts
+        p === nothing || append!(out, p)
     end
     isempty(out) && return zero()
     return TensorExpression(out)
+end
+
+# a summand in canonical order, as summands; nothing if it vanishes
+function _sort_summand(summand::CoeffPair)
+    (fac, new_terms) = _sort_factor_indices(summand[2])
+    fac == 0 && return nothing
+    (_, expout) = bubble_sort_with_grading!(new_terms)
+    return summands((summand[1] * fac) * expout)
 end
 
 """
@@ -2269,7 +3173,7 @@ function _sort_factor_indices(tt::TensorTerm)
         s == 0 && return (0, tt)            #the factor vanishes: nothing to build
         if t isa OperatorSuperType || s != 1 || inds != indices(t)
             t = copy(t)                     #then as sort_symmetric!, on the copy
-            set_indices!(t, inds)
+            _set_slots!(t, inds)
         end
         fac *= s
         out[k] = t
@@ -2306,6 +3210,29 @@ function dummy_uids(T::Tensorial)
     s = sizehint!(Set{UInt64}(), length(ds))      #sized once, not rehashed as it fills
     for d in ds
         push!(s, d.uid)
+    end
+    return s
+end
+# read off the slots, comparing as `dummies` does; a new uid bit looks back at nothing
+function dummy_uids(T::TensorTerm)
+    inds = indices(T)
+    n = length(inds)
+    s = Set{UInt64}()
+    byuid = n > _DUMMY_SCAN_CUTOFF
+    mask = UInt64(0)
+    @inbounds for k in 1:n
+        idx = inds[k][1]
+        isLightcone(idx) && continue
+        b = _bit(idx)
+        if mask & b != 0
+            for j in 1:(k-1)
+                q = inds[j][1]
+                (byuid ? q.uid == idx.uid : q === idx) || continue
+                push!(s, idx.uid)
+                break
+            end
+        end
+        mask |= b
     end
     return s
 end
@@ -2396,16 +3323,22 @@ function custom_order_isless(T1::TensorSuperType, T2::TensorSuperType, dummies=n
 end
 
 """
+The grade of exchanging two factors: the product of gradings, 0 for two matrices.
+"""
+_exchange_grade(a, b) = (_matrix_valued(a) && _matrix_valued(b)) ? 0 : grading(a) * grading(b)
+
+"""
 Whether two factors may be exchanged for free, contributing at most a grading sign and never an
 extra term.
 
 Anything that is not a pair of matrices reorders freely. Two matrices do so only when they are
 known explicitly to commute. See `has_commutation_rel` for the third case, a registered
 relation that does not vanish, where the exchange is allowed but costs a remainder.
+An operator acting on matrices counts as a matrix (`_matrix_valued`).
 """
 function can_swap(a::TensorSuperType, b::TensorSuperType)
-    (a isa MatrixSuperType && b isa MatrixSuperType) || return true
-    c = get(commutators, minmax(_ckey(a), _ckey(b)), nothing)
+    (_matrix_valued(a) && _matrix_valued(b)) || return true
+    c = _registered_relation(a, b)
     c === nothing && return false
     return c.grading == 1 && isZeroTens(c.C)
 end
@@ -2417,7 +3350,19 @@ exchanged at all.
 """
 function has_commutation_rel(a::TensorSuperType, b::TensorSuperType)
     (a isa MatrixSuperType && b isa MatrixSuperType) || return false
-    return haskey(commutators, minmax(_ckey(a), _ckey(b)))
+    return _registered_relation(a, b) !== nothing
+end
+
+"""
+Whether a factor is a matrix, or an operator other than a trace acting on one.
+"""
+function _matrix_valued(t::TensorSuperType)      # one method, so no dispatch on a factor of unknown type
+    t isa MatrixSuperType && return true
+    (t isa OperatorSuperType && !(t isa TraceSuperType)) || return false
+    for s in summands(operand(t)), f in terms(term(s))
+        _matrix_valued(f) && return true
+    end
+    return false
 end
 
 """
@@ -2427,7 +3372,7 @@ contribute a sign and never an extra term.
 function _all_freely_commuting(v)
     mats = Int[]
     @inbounds for i in eachindex(v)
-        v[i] isa MatrixSuperType && push!(mats, i)
+        _matrix_valued(v[i]) && push!(mats, i)
     end
     length(mats) < 2 && return true
     @inbounds for a in eachindex(mats), b in (a+1):length(mats)
@@ -2445,16 +3390,28 @@ function bubble_sort_with_grading!(T::TensorTerm)::Tuple{Int,TensorExpression}
     # algorithm that moves factors over long distances cannot account for the terms generated at
     # each intermediate transposition. 
     if n > 1 && _all_freely_commuting(v)
-        perm = sortperm(1:n; lt=(i, j) -> custom_order_isless(v[i], v[j], dums), alg=MergeSort)
+        perm = _small_sortperm((i, j) -> custom_order_isless(v[i], v[j], dums), n; alg=MergeSort)
         sgn = _graded_perm_sign(v, perm)
-        v .= v[perm]
-        update_indices!(T)
+        if any(t -> t isa OperatorSuperType, v)          #an operator's own indices are refreshed with the term's
+            v .= v[perm]
+            update_indices!(T)
+        elseif !issorted(perm)
+            # only the factors move: lay out their indices without checking again
+            v .= v[perm]
+            inds = Vector{IndexPair}(undef, length(indices(T)))
+            k = 1
+            for t in v
+                k = _copy_inds!(inds, k, t)
+            end
+            set_indices!(T, inds)
+        end
+        _joined_pair_vanishes(T) && return (sgn, zero())
         return (sgn, sgn * T)
     end
 
     swapped = true
     swaps = 0
-    out_expression = zero()
+    remainders = CoeffPair[]
     while swapped
         swapped = false
         for i in 1:(n-1)
@@ -2462,7 +3419,7 @@ function bubble_sort_with_grading!(T::TensorTerm)::Tuple{Int,TensorExpression}
             custom_order_isless(v[i+1], v[i], dums) || continue
             if can_swap(v[i], v[i+1])
                 v[i], v[i+1] = v[i+1], v[i]
-                swaps += grading(v[i]) * grading(v[i+1])
+                swaps += _exchange_grade(v[i], v[i+1])
                 swapped = true
             elseif !has_commutation_rel(v[i], v[i+1])
                 # two matrices with no relation registered do not commute, so this pair is simply
@@ -2471,18 +3428,46 @@ function bubble_sort_with_grading!(T::TensorTerm)::Tuple{Int,TensorExpression}
             else #need to apply the commutator and generate a new term
                 first_half = v[1:(i-1)] #should be same
                 final_half = v[(i+2):end]
-                (grade, comm) = get_commutator(v[i], v[i+1])#should get the commutator
+                (grade, comm) = get_commutator(v[i], v[i+1]; context=(first_half..., final_half...))#should get the commutator
 
-                out_expression += (-1)^(swaps)*sort(TensorTerm(first_half) * comm * TensorTerm(final_half))#recursively sort the rest
+                append!(remainders, summands((-1)^(swaps)*sort(TensorTerm(first_half) * comm * TensorTerm(final_half))))#recursively sort the rest
                 v[i], v[i+1] = v[i+1], v[i]
-                swaps += grading(v[i]) * grading(v[i+1]) + (grade < 0) #extra grade from operators
+                swaps += _exchange_grade(v[i], v[i+1]) + (grade < 0) #extra grade from operators
                 swapped = true
             end
         end
     end
     update_indices!(T)
-    # @show (-1)^(swaps)* T + out_expression
-    return ((-1)^(swaps), (-1)^(swaps) * T + out_expression)
+    _joined_pair_vanishes(T) && return ((-1)^(swaps), TensorExpression(remainders))
+    return ((-1)^(swaps), (-1)^(swaps) * T + TensorExpression(remainders))
+end
+
+"""
+Whether adjacent copies joined slot by slot make `T` vanish; [`_exchange_vanishes`](@ref) decides.
+"""
+function _joined_pair_vanishes(T::TensorTerm)
+    v = terms(T)
+    length(v) < 2 && return false
+    inds = indices(T)               #the factors' slots, laid out in order: factor k's run from off+1
+    off, ra = 0, length(indices(v[1]))
+    @inbounds for k in 1:(length(v)-1)
+        rb = length(indices(v[k+1]))
+        if ra != 0 && ra == rb
+            s = 1
+            for j in 1:ra
+                a = inds[off+j][1]
+                a.uid == inds[off+ra+j][1].uid || (s = 0; break)
+                s *= _pair_flip_sign(a.index_set)
+                s == 0 && break
+            end
+            # grading read only for a joined pair (few are)
+            s != 0 && isodd(grading(v[k])) && (s = -s)
+            s == -1 && return _exchange_vanishes(T)
+        end
+        off += ra
+        ra = rb
+    end
+    return false
 end
 
 function bubble_sort_index_with_grading!(T::TensorSuperType, mapping::Dict)
@@ -2620,7 +3605,7 @@ function _latex_coef(c, T::TensorExpression; drop_unit::Bool=true)
     c isa Number && return _latex_number(c)
     try
         op = SymbolicUtils.operation(c)
-        args = _unwrapnum.(SymbolicUtils.arguments(c))
+        args = _unwrapnum.(SymbolicUtils.sorted_arguments(c))      #canonical order (see _addends)
         if op === (+)
             return (false, "\\left(" * _join_terms(Tuple{Bool,String}[_latex_coef(a, T; drop_unit=false) for a in args]) * "\\right)")
         elseif op === (*)
@@ -2645,10 +3630,10 @@ end
 
 function to_latex(T::TensorExpression)
     summandss = summands(T)
-    isempty(summandss) && return "0"
+    isZeroTens(T) && return "0"
     out = ""
     for (i, tens) in enumerate(summandss)
-        neg, tex = _latex_coef(tens[1], T)
+        neg, tex = _latex_coef(tens[1], T; drop_unit=!isempty(terms(tens[2])))
         if i == 1
             neg && (out *= "-")
         else
@@ -2665,11 +3650,17 @@ A name as LaTeX.
 """
 function uni_to_TeX(charr::String)
     isempty(charr) && return ""
+    # a wildcard's ?/?? as written: latexify reads the name as Julia
+    startswith(charr, "?") && return "?" * uni_to_TeX(charr[nextind(charr, 1):end])
     mark, base = indexmark(charr)
     mark === nothing && return Base.replace(latexify(charr), "#\"L" => "")
     cmd = mark == COMBINING_MACRON ? "overline" : _TEX_MARK_TO_SUFFIX[mark]
     return "\\" * cmd * "{" * uni_to_TeX(base) * "}"
 end
+
+"""A name of a tensor, an operator or an index as LaTeX that reads back as that name: one of several
+characters braced, as `{\\beta}1` alone reads as β and then 1, and `ab` as a and b."""
+_latex_name(nm::String) = (tex = uni_to_TeX(nm); count(!_is_mark, nm) > 1 ? "{" * tex * "}" : tex)
 
 """
 An index list as LaTeX, one spacer group per index.
@@ -2681,8 +3672,8 @@ the same. Tensors and operators both come through here, so neither can lose that
 function _latex_indices(inds)
     out = ""
     for (ind, pos) in inds
-        tex = ind.name == "±" ? "\\pm" : ind.name == "∓" ? "\\mp" : uni_to_TeX(ind.name)
-        mark = ind isa DummyPatternIndex ? "?" : ""
+        (mark, nm) = _wild_mark(ind)
+        tex = nm == "±" ? "\\pm" : nm == "∓" ? "\\mp" : _latex_name(nm)
         out *= (pos.position == 0 ? "{ }^{" : "{ }_{") * mark * tex * "}"
     end
     return out
@@ -2695,7 +3686,7 @@ function _to_latex(T::TensorSuperType)
         #γ5 is named "γ5" and also carries its 5 as a label, so only the letter is the name - the
         #same trim `tens2str` makes for display. Rendering the whole name gave γ5^5.
         nm = T isa Gamma5 ? string(first(name(T))) : name(T)
-        out *= uni_to_TeX(nm) * " "
+        out *= _latex_name(nm) * " "
     end
     out *= _latex_indices(indices(T))
 
@@ -2716,12 +3707,11 @@ function _to_latex(T::TensorSuperType)
         end
 
     end
-    if function_of_on
-        fo = function_of(T)
-        if !isempty(fo)
-            names = sort!([c.name for c in fo], lt=_coord_lt)
-            out *= "(" * join(uni_to_TeX.(names), ",") * ")"
-        end
+    # always write the coordinates, so the TeX reader can recover them
+    fo = function_of(T)
+    if !isempty(fo)
+        names = sort!([c.name for c in fo], lt=_coord_lt)
+        out *= "(" * join(uni_to_TeX.(names), ",") * ")"
     end
     return Base.replace(out * " ", "\$" => "")
 
@@ -2747,19 +3737,15 @@ function tens2str(T::TensorSuperType)
         uppersempt::Bool = 1
         for (ind, pos) in tinds
             if pos.position == 0
-                if typeof(ind) == DummyPatternIndex
-                    uppers *= "?"
-                end
-                uppers = uppers * _display_name(ind.name)
+                (mark, nm) = _wild_mark(ind)
+                uppers = uppers * mark * _display_name(nm)
                 uppersempt = 0
                 lowers = lowers * "∘"
             else
                 uppers = uppers * "∘"
                 lowersempt = 0
-                if typeof(ind) == DummyPatternIndex
-                    lowers *= "?"
-                end
-                lowers = lowers * _display_name(ind.name)
+                (mark, nm) = _wild_mark(ind)
+                lowers = lowers * mark * _display_name(nm)
             end
         end
         if !uppersempt
@@ -2824,28 +3810,19 @@ end
 function replace(T::TensorTerm, old_T::TensorSuperType, new_T::TensorSuperType, repeat::Bool=true)
     replace(TensorExpression(T), old_T, new_T, repeat)
 end
-"""Naive replacements..."""
+"""Naive replacement of every factor equal to `old_T` by `new_T`, or only the first in each term when `repeat` is false."""
 function replace(TEx::TensorExpression, old_T::TensorSuperType, new_T::TensorSuperType, repeat::Bool=true)
-    for k in eachindex(TEx.summands)
-        summand = TEx.summands[k]
-        matches = []
-        for tind in eachindex(summand[2].terms)
-            if summand[2].terms[tind] == old_T
-                push!(matches, tind)
-            end
+    out = CoeffPair[]
+    for (c, tt) in summands(TEx)
+        fs = copy(terms(tt))
+        for k in eachindex(fs)
+            fs[k] == old_T || continue
+            fs[k] = new_T
+            repeat || break
         end
-
-        if repeat
-            for match in matches
-                summand[2].terms[match] = new_T
-            end
-        else
-            if !isempty(matches)
-                summand[2].terms[1] = new_T
-            end
-        end
+        push!(out, CoeffPair(c, TensorTerm(fs)))
     end
-    return update_indices!(TEx)
+    return TensorExpression(out)
 end
 
 ##############################################################################################################################
@@ -2963,15 +3940,6 @@ function young_projection(TEx::TensorExpression, proj::Union{Vector{String},Noth
 end
 
 
-function factor_weight(factor::String)
-    weight = 0
-    for subf in split_additive_factors(factor)
-        coef, _, _ = parse_factor(subf)
-        weight += abs(coef)
-    end
-    return weight
-end
-
 function factor_abs_sum(factor::String)
     sum_coeff = 0
     for subf in split_additive_factors(factor)
@@ -2998,7 +3966,19 @@ function young_projection(T::TensorSuperType, proj::Union{Vector{String},Nothing
 end
 
 function apply_young_projector(T::TensorSuperType, projector::Vector{String})
-    terms = Vector{Tuple{Rational{Int},Vector{Pair{IndexTypes,IndexPosition}}}}([(1, collect(indices(T)))])
+    out = CoeffPair[] #terms of the projection, one per permutation
+    for (prefact, inds) in _permuted_slots(indices(T), projector)
+        Tn = copy(T)
+        _set_slots!(Tn, inds)
+        push!(out, CoeffPair(prefact, TensorTerm(Tn)))
+    end
+    return TensorExpression(out) #normalisation fixed elsewhere above
+
+end
+
+# the slot orders a Young projector gives, with coefficients, unnormalised
+function _permuted_slots(slots::AbstractVector, projector::Vector{String})
+    terms = Vector{Tuple{Rational{Int},Vector{Pair{IndexTypes,IndexPosition}}}}([(1, collect(slots))])
     for proj in reverse(projector)
         terms = apply_string_factor(terms, proj)
     end
@@ -3006,17 +3986,73 @@ function apply_young_projector(T::TensorSuperType, projector::Vector{String})
     for (s, t) in terms
         result[t] = get(result, t, 0) + s
     end
-    no_dupes = [(s, t) for (t, s) in result if s != 0]
-    tex = zero() #new tensor expression to hold result of projection
-    for (prefact, inds) in no_dupes
-        Tn = copy(T)
-        set_indices!(Tn, inds)
-        # println("prefact: ", prefact)
-        tex += prefact * (Tn)
-        # println(tex)
-    end
-    return tex #normalisation fixed elsewhere above
+    return [(s, t) for (t, s) in result if s != 0]
+end
 
+# Σ c E over `orders`, `to` renamed to `from` slot by slot
+function _relabelled_sum(E::TensorExpression, from::AbstractVector, orders)
+    out = CoeffPair[]
+    for (c, to) in orders
+        rep = Dict{IndexPair,IndexPair}()
+        for (v, u) in zip(from, to), p in (upper, lower)
+            rep[u[1]=>p] = v[1] => p
+        end
+        Ek = copy(E)
+        set_indices_deep!(Ek, rep)
+        append!(out, summands(c * Ek))
+    end
+    isempty(out) && return zero()
+    return merge_sum(TensorExpression(out))
+end
+
+"""
+    symmetrise(E, i, j, k...; normalise=true)
+
+`E` symmetrised in its free indices `i, j, k...` (a vector, or none for all), of one set and level,
+divided by n!: T_{(ab)} = ½(T_{ab} + T_{ba}); `normalise=false` gives the sum alone. Only equal
+terms are added. See [`antisymmetrise`](@ref).
+"""
+symmetrise(E::Tensorial, inds=nothing; normalise::Bool=true) = _symmetrised(E, inds, true, normalise)
+symmetrise(E::Tensorial, i::IndexSuperType, rest::IndexSuperType...; normalise::Bool=true) =
+    _symmetrised(E, [i, rest...], true, normalise)
+
+"""
+    antisymmetrise(E, i, j, k...; normalise=true)
+
+As [`symmetrise`](@ref), each order with its sign: T_{[ab]} = ½(T_{ab} - T_{ba}).
+"""
+antisymmetrise(E::Tensorial, inds=nothing; normalise::Bool=true) = _symmetrised(E, inds, false, normalise)
+antisymmetrise(E::Tensorial, i::IndexSuperType, rest::IndexSuperType...; normalise::Bool=true) =
+    _symmetrised(E, [i, rest...], false, normalise)
+
+function _symmetrised(E::Tensorial, inds, sym::Bool, normalise::Bool)
+    what = sym ? "symmetrise" : "antisymmetrise"
+    X = E isa TensorExpression ? E : TensorExpression(E)
+    frees = free_indices_ordered(X)
+    chosen = if inds === nothing
+        frees
+    else
+        ps = Pair{IndexTypes,IndexPosition}[]
+        for i0 in inds
+            i = i0 isa Pair ? i0[1] : i0
+            k = findfirst(p -> p[1] == i, frees)
+            k === nothing && throw(ArgumentError("$what: $(i) is not a free index of the expression"))
+            any(p -> p[1] == i, ps) && throw(ArgumentError("$what: $(i) is given twice"))
+            push!(ps, frees[k])
+        end
+        ps
+    end
+    n = length(chosen)
+    n < 2 && return X
+    s1, l1 = chosen[1][1].index_set, chosen[1][2]
+    for (i, l) in chosen
+        i.index_set == s1 || throw(ArgumentError("$what: $(chosen[1][1]) and $(i) are of different index sets"))
+        l == l1 || throw(ArgumentError("$what: $(chosen[1][1]) and $(i) are at different levels; give the indices at one level"))
+    end
+    tab = sym ? generate_symmetric_tableau(n) : generate_antisymmetric_tableau(n)
+    w = normalise ? 1 // compute_hook_product(tab) : 1 // 1
+    orders = [(w * c, s) for (c, s) in _permuted_slots(chosen, compute_young_projector(tab))]
+    return _relabelled_sum(X, chosen, orders)
 end
 
 function compute_hook_product(tab::YoungTableau)
@@ -3154,19 +4190,6 @@ function perm_str(perm::Vector{<:Integer}, labels::Vector{<:Integer})
     parts = ["(" * join(c, " ") * ")" for c in cycles]
     return join(parts, "")
 end
-# sign of permutation
-function perm_sign(p::Vector{Int})
-    s = 1
-    for i in 1:(length(p)-1)
-        for j in (i+1):length(p)
-            if p[i] > p[j]
-                s *= -1
-            end
-        end
-    end
-    return s
-end
-
 function perm_to_cycles(perm::Vector{<:Integer}, labels::Vector{<:Integer})
     n = length(perm)
     visited = falses(n)
@@ -3221,7 +4244,7 @@ function col_antisym_sum(labels)
     first = true
 
     for perm in perms
-        s = perm_sign(perm)
+        s = permutation_sign(perm)
         term = perm_str(perm, labels)
 
         if first
@@ -3394,8 +4417,10 @@ The zero() tensor expression used globally in Alakazam.
 This is a method on `Base.zero` rather than a separate function: a package-owned `zero` would clash
 with the one `Base` exports, forcing users to write `Alakazam.zero()`. `Base` has no zero-argument
 `zero`, so this signature is unambiguous.
+
+One shared object with no summands: never change it in place.
 """
-const _zero = TensorExpression()
+const _zero = TensorExpression(_RAW, CoeffPair[])
 @inline zero()::TensorExpression = _zero
 const _consttensor=Tensor("")
 @inline consttens()::Tensor = _consttensor
@@ -3483,7 +4508,8 @@ function collect_indices!(inds::OrderedSet{IndexSuperType}, T)
         for ind in op_indices(T)
             push!(inds, ind[1])
         end
-        # indices hidden inside the operand
+        # a bracket's first argument and the operand, dummies included
+        T isa LieBracketSuperType && collect_indices!(inds, first(T))
         collect_indices!(inds, operand(T))
 
     elseif T isa TensorExpression
@@ -3510,6 +4536,7 @@ function collect_indices!(inds::Vector{IndexTypes}, T)
         for ind in op_indices(T)
             ind[1] in inds || push!(inds, ind[1])
         end
+        T isa LieBracketSuperType && collect_indices!(inds, first(T))
         collect_indices!(inds, operand(T))
     elseif T isa TensorExpression
         for summand in summands(T)

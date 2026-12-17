@@ -42,7 +42,13 @@
     # these need no setup at all, should work from fresh session
     @test isZeroTens(reduce_trace(Trace(g(μ))))
     @test isZeroTens(reduce_trace(Trace(g(μ) * g(ν) * g(ρ))))
-    @test isZeroTens(reduce_trace(Trace(Gamma5())))
+    # tr(γ5) is zero over an even-dimensional spacetime, left when γ5 has none
+    @test isZeroTens(reduce_trace(Trace(Gamma5(st))))
+    @test !isZeroTens(reduce_trace(Trace(Gamma5())))
+    # γ5 keeps its spacetime through copies, as the identity does
+    @test isZeroTens(reduce_trace(Trace(Alakazam.copy_owned(Gamma5(st)))))
+    @test isZeroTens(reduce_trace(Trace(Alakazam.symcopy(Gamma5(st)))))
+    @test reduce_trace(Trace(Alakazam.copy_owned(IdMatrix(st)))) == TensorExpression(4)
     @test isZeroTens(reduce_trace(Trace(Gamma5() * g(μ) * g(ν))))
     # matched up to cyclic rotation, so γ5 need not be written first
     @test isZeroTens(reduce_trace(Trace(g(μ) * g(ν) * Gamma5())))
@@ -78,11 +84,66 @@
     @test reduce_trace(Trace(Gamma(a => upper) * Gamma(b => upper))) ==
           32 * Metric([a => upper, b => upper])
     @test reduce_trace(Trace(g(μ) * g(ν))) == 4 * Metric([μ => upper, ν => upper])
+    # not zero: tr(γ^aγ^bγ^c) ∝ ϵ^{abc} in 3D, tr(γ5γ^aγ^b) in 2D, where γ5 ∝ γ^0γ^1
+    st3 = IndexSet("ident_three", (1, 2), upper, Metric)
+    @indices p:r ∈ st3
+    t3 = Trace(Gamma(p => upper) * Gamma(q => upper) * Gamma(r => upper))
+    @test !isZeroTens(reduce_trace(t3)) && !isZeroTens(eliminate_trace(TensorExpression(t3)))
+    @test isZeroTens(reduce_trace(Trace(Gamma(p => upper))))
+    @test reduce_trace(Trace(Gamma(p => upper) * Gamma(q => upper))) == 2 * Metric([p => upper, q => upper])
+    # in 3D γ5 is ∝ the identity, so its trace is left
+    @test !isZeroTens(reduce_trace(Trace(Gamma5(st3))))
+    # γ5 of different spacetimes are different
+    @test Gamma5(st) == Gamma5(st) && Gamma5(st) != Gamma5(st3)
+    @test !isZeroTens(simplify(Gamma5(st) - Gamma5(st3))) && isZeroTens(simplify(Gamma5(st) - Gamma5(st)))
+    # a single gamma traces to zero, except in 1D, where it is a number
+    st1 = IndexSet("ident_one", (1, 0), upper, Metric)
+    w1 = Index("ident_w", st1)
+    @test !isZeroTens(reduce_trace(Trace(Gamma(w1 => upper))))
+    st2 = IndexSet("ident_two", (1, 1), upper, Metric)
+    @indices s:t ∈ st2
+    @test !isZeroTens(reduce_trace(Trace(Gamma5() * Gamma(s => upper) * Gamma(t => upper))))
+    # γ5 anticommutes only in even dimensions; in 3D it is ∝ the identity
+    @test !isZeroTens(simplify(Gamma5() * Gamma(p => upper) + Gamma(p => upper) * Gamma5()))
+    @test !isZeroTens(reduce_trace(Trace(Gamma5() * Gamma(p => upper) * Gamma(q => upper))))
+
+    ###############################################
+    ### simplify reduces gammas that are already adjacent
+    ###############################################
+    @test simplify(g(μ) * g(ν) * g(μ, lower)) == -2 * g(ν)
+    @test simplify(g(μ) * g(μ, lower)) == TensorExpression(4)
+    @test simplify(g(μ) * g(ν) * g(ρ) * g(μ, lower)) == TensorExpression(4 * Metric([ν => upper, ρ => upper]))
+
+    ###############################################
+    ### Pauli algebra over a Euclidean set
+    ###############################################
+    sp = IndexSet("ident_pauli", (0, 3), upper, Metric)
+    @indices i:k ∈ sp
+    σ(x, p=upper) = Pauli(x => p)
+    @test !Alakazam.can_swap(σ(i), σ(j))
+    @test Alakazam.has_commutation_rel(σ(i), σ(j)) && Alakazam.get_commutator(σ(i), σ(j))[1] == -1
+    @test simplify(σ(i) * σ(i, lower)) == TensorExpression(3)
+    @test simplify(σ(i) * σ(j) * σ(i, lower)) == -σ(j)
+    # pair at mixed levels, σ^iσ_jσ^j = 3σ^i
+    @test simplify(σ(i) * σ(j, lower) * σ(j)) == 3 * σ(i)
+    # symmetric metric contracted with two indices of one ϵ is zero
+    @test isZeroTens(simplify(Metric([i => lower, k => lower]) * EpsilonTensor([i => upper, j => upper, k => upper])))
+    # σ^iσ^j = δ^{ij} + iϵ^{ijk}σ_k only over a 3D Euclidean set
+    noϵ(x) = !any(t -> t isa EpsilonTensorSuperType, (t for (_, tt) in summands(TensorExpression(x)) for t in terms(tt)))
+    lz = IndexSet("ident_pauli_lor", (1, 2), upper, Metric)
+    @indices l:n ∈ lz
+    @test noϵ(simplify(Pauli(l => upper) * Pauli(m => upper)))
+    p4 = IndexSet("ident_pauli_four", (0, 4), upper, Metric)
+    @indices u:v ∈ p4
+    @test noϵ(simplify(Pauli(u => upper) * Pauli(v => upper)))
+    # no Pauli anticommutator in four dimensions, where σ^μ = (1, σ⃗)
+    @test !Alakazam.has_commutation_rel(Pauli(u => upper), Pauli(v => upper))
 
     ###############################################
     ### clear_global! empties the registries but puts the defaults back
     ###############################################
     clear_global!()
+    @test !Alakazam.can_swap(Pauli(i => upper), Pauli(j => upper))
     # the Clifford relations survive, because `clear_global!` reloads them on the way out
     @test !Alakazam.can_swap(Gamma(μ => upper), Gamma(ν => upper))
     # the contraction and trace identities are methods, so nothing had to be reloaded for them

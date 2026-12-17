@@ -9,7 +9,7 @@ mutable struct Mat <: MatrixSuperType
     indices::Vector{IndexPair}
     Mat(d::TensorData, i::Vector{IndexPair}) = new(d, i)
     function Mat(name::String, args...)
-        return new(build_tensor(name, ℂ, args...)...)
+        return _register!(new(build_tensor(name, ℂ, args...)...))
     end
 end
 
@@ -19,7 +19,7 @@ mutable struct Spinor <: MatrixSuperType
     indices::Vector{IndexPair}
     Spinor(d::TensorData, i::Vector{IndexPair}) = new(d, i)
     function Spinor(name::String, args...)
-        return new(build_tensor(name, ℂ, args...)...)
+        return _register!(new(build_tensor(name, ℂ, args...)...))
     end
 end
 grading(::Spinor)=1
@@ -43,17 +43,13 @@ mutable struct IdMatrix <: MatrixSuperType
     IdMatrix(args...) = new(build_tensor("𝟙", args...)..., nothing)
 end
 
-# specialised copy with indexset
-copy(m::IdMatrix) = IdMatrix(m.data, m.indices, m.index_set)
-
 # Two identities on different spaces are different objects, even where the dims are the same
 function ==(a::IdMatrix, b::IdMatrix)
     a.index_set == b.index_set || return false
     return indices(a) == indices(b) && labels(a) == labels(b)
 end
 Base.hash(m::IdMatrix, h::UInt) =
-    hash(m.index_set === nothing ? "" : m.index_set.name, hash(IdMatrix, h))
-_extra_identity(m::IdMatrix) = m.index_set === nothing ? nothing : m.index_set.name
+    hash(m.index_set === nothing ? "" : m.index_set.name, hash(:IdMatrix, h))
 
 
 """Ket used in QM"""
@@ -62,7 +58,7 @@ mutable struct Ket <: KetSuperType
     indices::Vector{IndexPair}
     Ket(d::TensorData, i::Vector{IndexPair}) = new(d, i)
     function Ket(name::String, args...)
-        return new(build_tensor(name, ℂ, args...)...)
+        return _register!(new(build_tensor(name, ℂ, args...)...))
     end
     Ket(d::TensorData) = new(d, IndexPair[])
 end
@@ -72,7 +68,7 @@ mutable struct Bra <: BraSuperType
     indices::Vector{IndexPair}
     Bra(d::TensorData, i::Vector{IndexPair}) = new(d, i)
     function Bra(name::String, args...)
-        return new(build_tensor(name, ℂ, args...)...)
+        return _register!(new(build_tensor(name, ℂ, args...)...))
     end
     Bra(d::TensorData) = new(d, IndexPair[])
 end
@@ -85,7 +81,7 @@ function Base.show(io::IO, T::KetSuperType)
 end
 
 """Custom printing for braket notation."""
-function show_factor(io::IO, T::KetSuperType, pos::Int64, TT::TensorTerm)
+function show_factor(@nospecialize(io::IO), T::KetSuperType, pos::Int64, TT::TensorTerm)
     after_bra = pos > 1 && terms(TT)[pos - 1] isa BraSuperType
     print(io, after_bra ? "" : "|", tens2str(T), "⟩")
 end
@@ -95,10 +91,10 @@ mutable struct PauliM <: PauliSuperType
     indices::Vector{IndexPair}
     PauliM(d::TensorData, i::Vector{IndexPair}) = new(d, i)
     function PauliM(name::String, args...)
-        return new(build_tensor(name, ℂ, args...)...)
+        return _register!(new(build_tensor(name, ℂ, args...)...))
     end
     function PauliM(args...)
-        return new(build_tensor("σ", ℂ, args...)...)
+        return _register!(new(build_tensor("σ", ℂ, args...)...))
     end
 
 end
@@ -115,10 +111,10 @@ mutable struct GammaM <: GammaSuperType
     indices::Vector{IndexPair}
     GammaM(d::TensorData, i::Vector{IndexPair}) = new(d, i)
     function GammaM(name::String, args...)
-        return new(build_tensor(name, ℂ, args...)...)
+        return _register!(new(_build_gamma(name, args...)...))
     end
     function GammaM(args...)
-        return new(build_tensor("γ", ℂ, args...)...)
+        return _register!(new(_build_gamma("γ", args...)...))
     end
 end
 
@@ -128,11 +124,57 @@ mutable struct GammaT <: GammaTensorSuperType
     indices::Vector{IndexPair}
     GammaT(d::TensorData, i::Vector{IndexPair}) = new(d, i)
     function GammaT(name::String, args...)
-        return new(build_tensor(name, ℂ, args...)...)
+        return _register!(new(_build_gamma(name, args...)...))
     end
     function GammaT(args...)
-        return new(build_tensor("γ", ℂ, args...)...)
+        return _register!(new(_build_gamma("γ", args...)...))
     end
+end
+
+# build_tensor for a gamma, adding its slots' symmetries
+function _build_gamma(name::String, args::Vararg{Any,N}) where {N}
+    d, inds = build_tensor(name, ℂ, args...)
+    return _with_gamma_symmetries(d, inds), inds
+end
+
+# a gamma's slot symmetries: antisymmetric vector slots, spinor symmetry where fixed
+function _with_gamma_symmetries(d::TensorData, inds::Vector{IndexPair})
+    given = tableaux(d)
+    # only slots no given tableau covers
+    n = length(inds)
+    n < 2 && return d
+    if n <= 64
+        covered = UInt64(0)
+        for tab in given, k in tab.index_assignment
+            covered |= UInt64(1) << (k - 1)
+        end
+        n - count_ones(covered) < 2 && return d
+    end
+    vsets, vpos, spos = IndexSet[], Vector{Int}[], Int[]
+    for (k, (i, _)) in enumerate(inds)
+        S = i.index_set
+        if _is_spinor_set(S)
+            push!(spos, k)
+        elseif _is_spacetime_set(S)
+            g = findfirst(V -> V === S, vsets)
+            g === nothing ? (push!(vsets, S); push!(vpos, [k])) : push!(vpos[g], k)
+        end
+    end
+    open(ps) = !any(tab -> any(in(ps), tab.index_assignment), given)
+    add = YoungTableau[]
+    for ps in vpos
+        m = length(ps)
+        m >= 2 && open(ps) &&
+            push!(add, ps == 1:m ? generate_antisymmetric_tableau(m) : YoungTableau(fill(1, m), ps))
+    end
+    if length(vsets) == 1 && length(spos) == 2 && length(vpos[1]) + 2 == length(inds) && open(spos)
+        S = inds[spos[1]][1].index_set
+        if inds[spos[2]][1].index_set === S
+            s = _fixed_spinor_symmetry(length(vpos[1]), vsets[1], S)
+            s == 0 || push!(add, YoungTableau(s == 1 ? [2] : [1, 1], spos))
+        end
+    end
+    return isempty(add) ? d : _with_tableaux(d, union(given, add))
 end
 
 mutable struct PauliT <: PauliTensorSuperType
@@ -140,10 +182,10 @@ mutable struct PauliT <: PauliTensorSuperType
     indices::Vector{IndexPair}
     PauliT(d::TensorData, i::Vector{IndexPair}) = new(d, i)
     function PauliT(name::String, args...)
-        return new(build_tensor(name, ℂ, args...)...)
+        return _register!(new(build_tensor(name, ℂ, args...)...))
     end
     function PauliT(args...)
-        return new(build_tensor("σ", ℂ, args...)...)
+        return _register!(new(build_tensor("σ", ℂ, args...)...))
     end
 end
 
@@ -195,17 +237,12 @@ end
     Gamma(args...)
 
 Gamma matrices. Returns the matrix form `GammaM` when the indices lie in a single set, and the
-component form `GammaT` when spinor indices are given explicitly.
+component form `GammaT` when spinor indices are given explicitly. Both carry their slots'
+symmetries (in the spinor slots where the dimension and the form fix it).
 """
 Gamma(d::TensorData, i::Vector{IndexPair}) = GammaM(d, i)
-function Gamma(name::String, args...)
-    t = GammaM(name, args...)
-    return _is_component_form(t) ? GammaT(data(t), indices(t)) : t
-end
-function Gamma(args...)
-    t = GammaM(args...)
-    return _is_component_form(t) ? GammaT(data(t), indices(t)) : t
-end
+Gamma(name::String, args...) = _matrix_or_components(GammaM, GammaT, _build_gamma(name, args...)...)
+Gamma(args...) = Gamma("γ", args...)
 
 """
     Pauli(args...)
@@ -214,27 +251,43 @@ As `Gamma`, for the Pauli matrices. The component form (σ^{μ})_{α α̇} carri
 one dotted spinor index, which live in different sets again, so the same test selects it.
 """
 Pauli(d::TensorData, i::Vector{IndexPair}) = PauliM(d, i)
-function Pauli(name::String, args...)
-    t = PauliM(name, args...)
-    return _is_component_form(t) ? PauliT(data(t), indices(t)) : t
-end
-function Pauli(args...)
-    t = PauliM(args...)
-    return _is_component_form(t) ? PauliT(data(t), indices(t)) : t
+Pauli(name::String, args...) = _matrix_or_components(PauliM, PauliT, build_tensor(name, ℂ, args...)...)
+Pauli(args...) = Pauli("σ", args...)
+
+# matrix form, or component form across sets; registered as returned
+function _matrix_or_components(M, T, d::TensorData, i::Vector{IndexPair})
+    t = M(d, i)
+    return _register!(_is_component_form(t) ? T(d, i) : t)
 end
 
+"""
+    Gamma5(st)
+
+γ5 of the spacetime `st`. `tr(γ5)` is zero in even dimensions, left as is in odd ones or without
+`st`.
+"""
 mutable struct Gamma5 <: Gamma5SuperType
     data::TensorData
     indices::Vector{IndexPair}
-    Gamma5(d::TensorData, i::Vector{IndexPair}) = new(d, i)
+    index_set::Union{IndexSet,Nothing}# The spacetime it belongs to
+    Gamma5(d::TensorData, i::Vector{IndexPair}) = new(d, i, nothing)
+    Gamma5(d::TensorData, i::Vector{IndexPair}, st::Union{IndexSet,Nothing}) = new(d, i, st)
+    Gamma5(st::IndexSet, args...) = new(build_tensor("γ5", ℂ, "5" => upper, args...)..., st)
     function Gamma5(name::String, args...)
-        return new(build_tensor(name, ℂ, "5" => upper, args...)...)
+        return _register!(new(build_tensor(name, ℂ, "5" => upper, args...)..., nothing))
     end
     function Gamma5(args...)
-        return new(build_tensor("γ5", ℂ, "5" => upper, args...)...)
+        return _register!(new(build_tensor("γ5", ℂ, "5" => upper, args...)..., nothing))
     end
 
 end
+==(a::Gamma5, b::Gamma5) = a.index_set == b.index_set && invoke(==, Tuple{TensorSuperType,TensorSuperType}, a, b)
+
+# specialised copies, keeping the space the matrix belongs to
+copy(m::Union{IdMatrix,Gamma5}) = typeof(m)(m.data, m.indices, m.index_set)
+symcopy(m::Union{IdMatrix,Gamma5}) = copy(m)
+copy_owned(m::Union{IdMatrix,Gamma5}) = typeof(m)(m.data, copy(m.indices), m.index_set)
+_extra_identity(m::Union{IdMatrix,Gamma5}) = m.index_set === nothing ? nothing : m.index_set.name
 
 """
     @matrix MatrixType
@@ -266,8 +319,9 @@ function contract_sigma(T::Tensorial)
     return eliminate_kronecker(contract_metrics(eliminate_epsilon(result)))
 end
 
-"""Eliminate matrices from an expression using matrix product rules."""
-eliminate_matrices(T::Tensorial,mat_type::Type=MatrixSuperType)=contract_adjacent(T,mat_type)
+"""Eliminate matrices from an expression using matrix product rules. By default matrices are dragged
+together to be contracted; `drag=false` only contracts those already adjacent."""
+eliminate_matrices(T::Tensorial,mat_type::Type=MatrixSuperType; drag::Bool=true)=contract_adjacent(T,mat_type; drag)
 
 """
 Generic reduce matrix function, can be overloaded to define new identities.
@@ -306,10 +360,10 @@ function _gamma_sandwich(mid::Vector{TensorSuperType}, d)
     if n == 2
         (i1, p1), (i2, p2) = indices(mid[1])[1], indices(mid[2])[1]
         out = TensorExpression(4 * _gamma_pair(i1, p1, i2, p2))
-        return d == 4 ? out : out + (d - 4) * TensorTerm(mid)
+        return isequal(d, 4) ? out : out + (d - 4) * TensorTerm(mid)
     elseif n == 3
         out = TensorExpression(-2 * TensorTerm(TensorSuperType[mid[3], mid[2], mid[1]]))
-        return d == 4 ? out : out + (4 - d) * TensorTerm(mid)
+        return isequal(d, 4) ? out : out + (4 - d) * TensorTerm(mid)
     end
     lastg = mid[end]
     head = TensorSuperType[mid[i] for i in 1:(length(mid)-1)]
@@ -348,22 +402,26 @@ function reduce_matrix(σ1::PauliSuperType, σ2::PauliSuperType, tterm::TensorTe
     if length(indices(σ2)) == length(indices(σ1))#same #inds for contraction.
         if length(indices(σ1)) == 1#basic pauli
             refindex = indices(σ1)[1]
-            if refindex[2] != indices(σ2)[1][2] #different pos
-                return (false,  zero())
-            end
-            _can_raise_lower(refindex[1].index_set) || return (false, zero())
+            # σσ = δ + iϵσ only in 3D with a positive metric
+            S = refindex[1].index_set
+            (_pair_flip_sign(S) == 1 && isequal(S.range, 3) && S.signature[1] == 0) || return (false, zero())
             spare = get_unused_indices(tterm, refindex[1].index_set)
+            # σ2's index to σ1's level; ϵ needs one level
+            other = indices(σ2)[1]
+            lowering = 1
+            if refindex[2] != other[2] #different pos
+                m = safe_pop!(spare, refindex[1].index_set)
+                lowering = generate_metric(other, m => other[2])
+                other = m => refindex[2]
+            end
             newind = safe_pop!(spare,refindex[1].index_set)
-            mt = generate_metric(indices(σ1)[1], indices(σ2)[1])
+            mt = generate_metric(indices(σ1)[1], other)
             metind=safe_pop!(spare,refindex[1].index_set)
-            res = mt + im * EpsilonTensor(vcat(indices(σ1), indices(σ2), newind => refindex[2])) * generate_metric(newind => op_pos(refindex[2]),metind=>op_pos(refindex[2]))*Pauli(metind => (refindex[2]))
-            return (true, res)
-        elseif length(indices(σ1)) == 1#explicit spinor inds 
-
+            res = mt + im * EpsilonTensor(vcat(indices(σ1), [other], newind => refindex[2])) * generate_metric(newind => op_pos(refindex[2]),metind=>op_pos(refindex[2]))*Pauli(metind => (refindex[2]))
+            return (true, lowering * res)
         end
-    else
-        return (false,  zero())
     end
+    return (false, zero())
 end
 
 """
@@ -376,8 +434,11 @@ contract_adjacent(To::Tensorial, ::typeof(Pauli)) = contract_adjacent(To, PauliS
 Moves matrices of the given type to be adjacent, then contracts them when possible
 using simplification rules. When no identity applies to the full set of target
 matrices, progressively smaller subsets are dragged adjacent and tried instead.
+`drag=false` tries only runs already adjacent.
 """
-function contract_adjacent(To::Tensorial, target_type::Type=MatrixSuperType)
+function contract_adjacent(To::Tensorial, target_type::Type{M}=MatrixSuperType; drag::Bool=true) where {M}
+    # nothing to contract unless a term has at least two matrices
+    any(s -> count(t -> t isa target_type, terms(s[2])) >= 2, summands(TensorExpression(To))) || return To
     T = copy(1 * To)
 
     resultout =  zero()
@@ -386,7 +447,7 @@ function contract_adjacent(To::Tensorial, target_type::Type=MatrixSuperType)
 
     while changed
         changed = false
-        new_resultout =  zero()
+        next = CoeffPair[]
 
         for k in eachindex(summands(T))
             summand = summands(T)[k]
@@ -394,21 +455,23 @@ function contract_adjacent(To::Tensorial, target_type::Type=MatrixSuperType)
             target_indices = findall(t -> t isa target_type, all_terms)
 
             if length(target_indices) < 2
-                new_resultout += summand[1] * TensorTerm(all_terms)
+                push!(next, CoeffPair(summand[1], TensorTerm(all_terms)))
                 continue
             end
             summand_contracted = false
             # Largest subsets first
-            for subset in subsets_decreasing(target_indices)
+            for subset in (drag ? subsets_decreasing(target_indices) : adjacent_runs_decreasing(target_indices))
                 anchor = subset[1]
                 m = length(subset)
 
-                dragged = drag_subset_adjacent(summand[1], all_terms, subset, target_type)
+                # no dragging: the run is adjacent already
+                pieces = drag ? summands(drag_subset_adjacent(summand[1], all_terms, subset, target_type)) :
+                         ((summand[1], summand[2]),)
 
                 candidate =  zero()
                 subset_hit = false
 
-                for (c, trms) in summands(dragged)
+                for (c, trms) in pieces
                     t = terms(trms)
                     run_ok = (anchor + m - 1 <= length(t)) &&
                              all(t[anchor + j - 1] isa target_type for j in 1:m)
@@ -430,15 +493,15 @@ function contract_adjacent(To::Tensorial, target_type::Type=MatrixSuperType)
                         end
                     end
 
-                    # commutator side-terms
-                    if !reduced_here
+                    # commutator side-terms, there are none without dragging
+                    if !reduced_here && drag
                         candidate += c * trms
                     end
                 end
 
                 if subset_hit
                     # commit the dragged+reduced form only on success
-                    new_resultout += candidate
+                    append!(next, summands(TensorExpression(candidate)))
                     summand_contracted = true
                     any_contraction = true
                     changed = true
@@ -447,9 +510,10 @@ function contract_adjacent(To::Tensorial, target_type::Type=MatrixSuperType)
             end
 
             if !summand_contracted
-                new_resultout += summand[1] * TensorTerm(all_terms)
+                push!(next, CoeffPair(summand[1], TensorTerm(all_terms)))
             end
         end
+        new_resultout = TensorExpression(next)
         T = new_resultout
         resultout = new_resultout
     end
@@ -462,9 +526,7 @@ function contract_adjacent(To::Tensorial, target_type::Type=MatrixSuperType)
 end
 
 """
-Generalization of `drag_to_adjacent_n` to an arbitrary (sorted, ascending) subset
-of target positions. Drags each subset element, in order, to sit directly after
-the first subset element (the anchor), accumulating commutator terms.
+Drag the subset's positions (ascending) next to its first, collecting commutator terms.
 """
 function drag_subset_adjacent(summand_coeff, all_terms, subset::Vector{Int}, target_type::Type)
     anchor = subset[1]
@@ -475,28 +537,37 @@ function drag_subset_adjacent(summand_coeff, all_terms, subset::Vector{Int}, tar
     n == 1 && return term_list
     for k in 2:n
         target_pos = anchor + k - 1
-        new_term_list =  zero()
+        next = CoeffPair[]
         for (c, tterm) in summands(term_list)
             trms = terms(tterm)
             occurrences = findall(t -> t isa target_type, trms)
             # commutator side-terms may have consumed some targets: skip those
             if length(occurrences) < ranks[k]
-                new_term_list += c * tterm
+                push!(next, CoeffPair(c, tterm))
                 continue
             end
             current_pos = occurrences[ranks[k]]
             if current_pos == target_pos
-                new_term_list += c * tterm
+                push!(next, CoeffPair(c, tterm))
                 continue
             end
             dragged = drag_to_adjacent(c, trms, target_pos - 1, current_pos)
             # a drag blocked by a non-commuting pair leaves its term as it stood
-            new_term_list += dragged === nothing ? c * tterm : dragged
+            append!(next, dragged === nothing ? [CoeffPair(c, tterm)] : summands(TensorExpression(dragged)))
         end
-        term_list = new_term_list
+        term_list = TensorExpression(next)
     end
 
     return term_list
+end
+
+"""All runs of consecutive positions in the sorted `v` of length >= 2, longest first."""
+function adjacent_runs_decreasing(v::Vector{Int})
+    out = Vector{Vector{Int}}()
+    for r in length(v):-1:2, a in 1:(length(v)-r+1)
+        v[a+r-1] - v[a] == r - 1 && push!(out, v[a:(a+r-1)])
+    end
+    return out
 end
 
 """
@@ -552,13 +623,13 @@ function drag_to_adjacent(summand_coeff, all_terms, i, j)
         return term_list
     end
     while pos > i + 1
-        new_term_list =  zero()
+        next = CoeffPair[]
         for (c, tterm) in summands(term_list)
             trms = terms(tterm)
             # Remainders generated on the way have lost the target to a commutator, so there is nothing left to drag in them.
             # they are carried through untouched and left for the caller's next pass. only summands still holding the target are moved.
             if pos > length(trms) || trms[pos] !== target
-                new_term_list += c * tterm
+                push!(next, CoeffPair(c, tterm))
                 continue
             end
             left = trms[pos-1]
@@ -570,121 +641,90 @@ function drag_to_adjacent(summand_coeff, all_terms, i, j)
             elseif !has_commutation_rel(left, right)
                 return nothing        # non-commuting and unrelated: the drag cannot be made
             else
-                (grade, extra) = get_commutator(left, right)  # returns (sign*swap, extra commutator terms)
+                (grade, extra) = get_commutator(left, right; context=trms)  # returns (sign*swap, extra commutator terms)
             end
             # simple swap term
             new_terms = copy(trms)
             new_terms[pos-1] = right
             new_terms[pos] = left
-            swaps = grading(trms[pos-1]) * grading(trms[pos]) + (grade < 0)
-            new_term_list += (c * (-1)^(swaps) * TensorTerm(new_terms))
+            swaps = _exchange_grade(trms[pos-1], trms[pos]) + (grade < 0)
+            push!(next, CoeffPair(c * (-1)^(swaps), TensorTerm(new_terms)))
             # extra commutator terms if any
             if extra !== nothing
                 extra_terms = TensorTerm(trms[1:(pos-2)]) * (extra) * TensorTerm(trms[(pos+1):end])
-                new_term_list += (c * extra_terms)
+                append!(next, summands(TensorExpression(c * extra_terms)))
             end
         end
-        term_list = new_term_list
+        term_list = TensorExpression(next)
         pos -= 1
     end
     return term_list
 end
 
-function drag_to_adjacent_n(summand_coeff, all_terms, indices::Vector{Int})
-    anchor = indices[1]
-    n = length(indices)
-    # start with a single summand
-    term_list = summand_coeff * TensorTerm(all_terms)
-    for k in 2:n
-        target_pos = anchor + k - 1
-        new_term_list =  zero()
-        for (c, tterm) in summands(term_list)
-            trms = terms(tterm)
-            # find current position of k-th target by searching for target_type
-            # it should be the k-th occurrence of target_type in trms
-            occurrences = findall(t -> t isa typeof(all_terms[indices[k]]), trms)
-            if length(occurrences) < k || occurrences[k] == target_pos
-                new_term_list += c * tterm
-                continue
-            end
-            current_pos = occurrences[k]
-            dragged = drag_to_adjacent(c, trms, target_pos - 1, current_pos)
-            new_term_list += dragged === nothing ? c * tterm : dragged
-        end
-        term_list = new_term_list
-    end
-    # @show term_list,"outer"
-    return term_list
-end
-
 """
-If there is a simplification rule found, manipulate by raising and lowering indicies until the layout matches
+Applies `pattern_terms = rhs_template` to the matrices `actual_terms`, raising and lowering indices
+to fit: `(true, result)`, or `(false, 0)` when they do not match.
 """
 function match_and_apply_rule(pattern_terms, actual_terms, rhs_template, full_term)
-    if length(free_indices_ordered(TensorTerm(pattern_terms))) != length(free_indices_ordered(TensorTerm(actual_terms)))
-        return (false,  zero())
-    end
-    # a slot whose level differs from the pattern's is bridged with a metric
-    for (pat, act) in zip(pattern_terms, actual_terms), (pp, ap) in zip(indices(pat), indices(act))
-        pp[2] != ap[2] && !_can_raise_lower(ap[1].index_set) && return (false, zero())
-    end
-    substitution = Dict{Pair{IndexSuperType,IndexPosition},Pair{IndexSuperType,IndexPosition}}()
-
-    corrected_terms = TensorSuperType[]
-    used_dummies = Set{IndexSuperType}()
-
+    length(pattern_terms) == length(actual_terms) || return (false, zero())
+    names = Dict{IndexSuperType,IndexSuperType}()
+    ends = Dict{IndexSuperType,Int}()                  # number of slots each pattern index fills, two for a contracted pair
     for (pat, act) in zip(pattern_terms, actual_terms)
-        index_map = Dict{Pair{IndexSuperType,IndexPosition},Pair{IndexSuperType,IndexPosition}}()  # a_idx => dummy at p_pos, for replacing on act
-        for (p_idx, a_idx) in zip(indices(pat), indices(act))
-            p_name, p_pos = p_idx
-            a_name, a_pos = a_idx
-
-            if p_pos != a_pos
-                dummies = get_unused_indices(full_term, a_name.index_set)
-                filter!(x -> !(x in used_dummies), dummies)
-                dummy = safe_pop!(dummies, a_name.index_set)
-                push!(used_dummies, dummy)
-                substitution[p_idx] = dummy => p_pos
-                
-                push!(corrected_terms, Metric([a_name => a_pos, dummy => a_pos]))
-             
-                index_map[a_idx] = (dummy => p_pos)  # act gets dummy at pattern's level
-            else
-                substitution[p_idx] = a_idx
-                index_map[a_idx] = a_idx  # no change
-            end
+        (_same_tensor_kind(pat, act) && length(indices(pat)) == length(indices(act))) || return (false, zero())
+        for (pp, ap) in zip(indices(pat), indices(act))
+            get!(names, pp[1], ap[1]) == ap[1] || return (false, zero())
+            isLightcone(pp) || (ends[pp[1]] = get(ends, pp[1], 0) + 1)     # a repeated lightcone component is not a contracted pair
         end
-        # replace indices on act with corrected versions
-        push!(corrected_terms, set_indices_deep!(act, index_map))
     end
-    # @show corrected_terms
-    #handle dummies that clash in the pattern
+    allunique(values(names)) || return (false, zero())
+
+    substitution = Dict{IndexPair,IndexPair}()
+    metrics = TensorSuperType[]
+    used = Set{IndexSuperType}()
+    turned = Dict{IndexSuperType,Int}()                # number of ends of each contracted pair raised/lowered
+    claimed = nothing
+    sign = 1
+    for (pat, act) in zip(pattern_terms, actual_terms), (pp, ap) in zip(indices(pat), indices(act))
+        # lightcone components match only themselves, never summed
+        pair = get(ends, pp[1], 0) == 2
+        (_same_component(pp, ap) && !(pair && isLightcone(ap))) || return (false, zero())
+        if pp[2] == ap[2]
+            substitution[pp] = ap
+        elseif pair
+            turned[pp[1]] = get(turned, pp[1], 0) + 1
+            turned[pp[1]] == 1 && (sign *= _pair_flip_sign(ap[1].index_set))
+            substitution[pp] = ap[1] => pp[2]
+        else
+            _can_raise_lower(ap[1].index_set) || return (false, zero())
+            claimed === nothing && (claimed = IndexTypes[]; collect_indices!(claimed, full_term))
+            (s, g, slot) = _level_bridge(ap, claimed)
+            sign *= s
+            push!(used, slot[1])
+            push!(metrics, g)
+            substitution[pp] = slot
+        end
+    end
+    # fail if a pair turned at one end only, or cannot turn
+    (sign == 0 || any(isodd, values(turned))) && return (false, zero())
+
+    # rename dummies of the right-hand side that clash with the term's indices
     rhs_dummies = dummies(rhs_template)
-    actual_free = Set(i[1] for i in union(indices(full_term), indices(TensorTerm(corrected_terms))))
-    clashing = filter(d -> any(x -> x== d, actual_free), rhs_dummies)
+    actual_free = Set{IndexSuperType}(i[1] for i in indices(full_term))
+    union!(actual_free, used)
+    clashing = filter(d -> d in actual_free, rhs_dummies)
     if !isempty(clashing)
         rhs_template = copy(rhs_template)
         for clash_idx in clashing
             fresh = get_unused_indices(full_term, clash_idx.index_set)
             filter!(x -> !(x in actual_free), fresh)
-            replacement = safe_pop!(fresh,clash_idx.index_set)
-            push!(used_dummies, replacement)
+            replacement = safe_pop!(fresh, clash_idx.index_set)
+            push!(actual_free, replacement)
             substitution[clash_idx=>upper] = replacement => upper
             substitution[clash_idx=>lower] = replacement => lower
         end
     end
     rhs = set_from_pattern(rhs_template, substitution)
-    target_indices = findall(x -> x isa typeof(actual_terms[1]), corrected_terms)
-    dragged = drag_to_adjacent_n(1, corrected_terms, target_indices)
-    # replace adjacent block with rhs, keeping surrounding metrics
-    result =  zero()
-    n = length(actual_terms)
-    for (c, tterm) in summands(dragged)
-        t = terms(tterm)
-        new_anchor = findfirst(x -> x isa typeof(actual_terms[1]), t)
-        result += c * TensorTerm(t[1:(new_anchor-1)]) * rhs * TensorTerm(t[(new_anchor+n):end])
-    end
-    return (true, result)
+    return (true, TensorExpression(sign * TensorTerm(metrics) * rhs))
 end
 
 """

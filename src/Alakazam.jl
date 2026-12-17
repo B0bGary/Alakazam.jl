@@ -21,6 +21,7 @@ import Base.:replace
 import Base.//
 import Symbolics: simplify
 import Symbolics: terms
+import Symbolics: substitute
 
 ##########################
 #basic objs
@@ -33,8 +34,10 @@ export raise_all, lower_all, flip_all
 export SymorNum
 #global properties
 export SET_REGISTRY, COORD_REGISTRY, sort_order, get_sort_order, custom_sort_order!
+export registered, RegisteredObject
+export parse_cadabra, @cadabra, @cdb_str, cadabra_rules, cadabra_rule, substitute_cadabra, declare_cadabra
 export add_global_property!, get_global_values
-export load_defaults!, load_gamma_defaults!
+export load_defaults!, load_gamma_defaults!, load_pauli_defaults!
 export clear_global!, clear_commutators!, clear_sort_order!, clear_covariant!, clear_coords!, clear_indexsets!
 export lower, upper, bosonic, fermionic, ↑, ↓
 export show_function_of, function_of_on
@@ -64,7 +67,7 @@ export CliffordTensorSuperType, GammaTensorSuperType, PauliTensorSuperType
 export OperatorSuperType, LeibnizOperatorSuperType, DerivativeSuperType, PartialSuperType
 export CovDerivSuperType, VariationalSuperType, LieBracketSuperType
 export HomomorphismSuperType, AntimorphismSuperType, InvolutionSuperType
-export CyclicSuperType, TraceSuperType
+export CyclicSuperType, TraceSuperType, DifferentiableFunctionSuperType, Fn
 export NumberSet, LieAlgebraSuperType
 export numberfield, isrealfield
 export GeneratorDerivSuperType
@@ -74,6 +77,7 @@ export GeneratorDerivSuperType
 ##########################
 export data
 #expression
+export keep
 export terms, coefficients, coef, summands, is_const, first_summand, first_coef, singleterm, hasIndices, isZeroTens, isTensorTerm, isTensor
 export name, function_of, indices, weights, tableaux, grading, labels
 export set_name!, set_indices!, set_indices_deep!, update_indices!, set_index!
@@ -101,6 +105,7 @@ export MixedWeightOperandTerms, SameLevelDummyError, InvalidDerivativeBasis, Inv
 #tableau
 ##########################
 export YoungTableau, generate_symmetric_tableau, generate_antisymmetric_tableau, generate_riemann_tableau, young_projection
+export symmetrise, antisymmetrise
 export young_projector_size, multiterm_reduce
 
 ##########################
@@ -109,7 +114,7 @@ export young_projector_size, multiterm_reduce
 export Metric, KroneckerDelta, EpsilonTensor, Delta
 export is_riemann_metric
 export Mat, IdMatrix, Spinor, Pauli, Gamma, Gamma5, spinor_dimension, spinor_indexset
-export GammaM, GammaT, PauliM, PauliT, clifford_rank
+export GammaM, GammaT, PauliM, PauliT, clifford_rank, reduce_clifford, clifford_representation, invariant_form, fierz_expand
 export reduce_matrix, contract_sigma, @mrule, @matrix, has_commutation_rel
 export contract_adjacent#needed for macro
 
@@ -120,7 +125,7 @@ export SymplecticForm
 ##########################
 export pop_metric, contract_metrics, eliminate_kronecker, eliminate_epsilon,eliminate_matrices,eliminate_trace
 export antisym_contraction,conj_convention
-export ≅, cong, get_weighted_terms, term_weight, drop_weight_above, drop_weight_below, ×, append, rename_dummies, rename_dummies!, rename_dummies_excluded, rename_dummies_excluded!
+export ≅, cong, get_weighted_terms, term_weight, drop_weight_above, drop_weight_below, ×, append, rename_dummies, rename_dummies!, rename_dummies_excluded, rename_dummies_excluded!, split_index
 export get_unused_indices
 export simplify, hard_simplify, simp_ops_n_sym, canonicalise, canonicalize,collect_terms
 
@@ -131,7 +136,7 @@ export add_commutator!#needed for macro
 
 ##########################
 #replacements
-export replace_pattern, solve_linear
+export replace_pattern, solve_linear, substitute
 
 ###########################
 #diffgeo etc
@@ -146,6 +151,7 @@ export RegisteredExpansion, Derivative, PartialDerivative
 export @action, Partial, PD, derive, expand_derivative, derive, coord, apply_derivative, product_rule, symmetrise_partials
 export @covariant
 export add_derivative_action#needed for macro
+export add_index_action!
 export derivative_algebra, set_operand_deep!, commute, CovariantCommutator
 export commute_right
 
@@ -168,7 +174,7 @@ export Superspace, generate_grassmann_product, GrassmannStructure, independent_s
 export generate_superfield, generate_superfield_naive, project_to_component, grassmann_coefficient
 export grassmann_order, drop_nilpotent
 
-export measure, integrate, ∫
+export integrate, ∫
 
 export render_compact
 
@@ -198,6 +204,7 @@ export symmetrise_partials#fix this!!!!
 #integration by parts
 export drop_total_derivatives, reduce_bp_with, strip_derivatives, rebuild_nested
 export drop_total_derivatives_general
+export drop_zeros, traceless!
 
 
 export CoeffPair, fresh_indices
@@ -228,10 +235,12 @@ export @syms #reexport from symbolics...
 
 #core typelist
 include("core/supertyping.jl")
+include("core/threads.jl")
 #core components
 #algebra
 include("algebra/algebras.jl")
 include("core/indices.jl")
+include("core/registry.jl")
 include("tensors/young.jl")
 include("core/custom_exceptions.jl")
 #base components
@@ -251,14 +260,20 @@ include("operators/derivative_ops.jl")
 include("core/tensor_replacements.jl")
 include("core/simplify_tableaux.jl")
 include("operators/parts.jl")
+include("core/zeros.jl")
+include("core/dimensional.jl")
 include("operators/variations.jl")
 #lie bracketss
 include("operators/lie.jl")
 #traces
 include("operators/trace.jl")
+include("operators/functions.jl")
 include("operators/conjugation.jl")
 # identities
 include("core/identities.jl")
+include("core/clifford.jl")
+include("core/invariant_form.jl")
+include("tensors/cadabra_parse.jl")
 #superspace
 include("superspace/superspace.jl")
 include("superspace/superfield.jl")
@@ -285,7 +300,8 @@ const sort_order = Dict{String,Int}()
 
 """Global user workspace values. Collated for serialisation. User can add to this list."""
 const global_values=Dict("sort_order"=>sort_order, "coordinates"=>COORD_REGISTRY, "index_sets"=>SET_REGISTRY, "covariant_expansions"=>DERIVATIVE_EXPANSIONS,
-    "commutators"=>commutators, "derivative_actions"=>derivative_actions, "derivative_commutators"=>derivative_algebra)
+    "commutators"=>commutators, "derivative_actions"=>derivative_actions, "derivative_commutators"=>derivative_algebra,
+    "traceless"=>TRACELESS)
 
 """
 Clears all global registrations, like commutators, sort order, index sets...
@@ -297,6 +313,23 @@ function clear_global!()
     for (k, v) in global_values
         empty!(v)
     end
+    empty!(index_actions)
+    empty!(_INDEX_ACTION_NAMES)
+    # kept by set names, which a new session may reuse
+    empty!(_CLIFFORD_REPS)
+    empty!(_CLIFFORD_BASES)
+    empty!(_CLIFFORD_RESULTS)
+    empty!(_FIERZ_NORMS)
+    empty!(_INVARIANT_GROUPS)
+    empty!(_INVARIANT_DUALS)
+    empty!(_INVARIANT_FORMS)
+    empty!(_INVARIANT_MIRRORS)
+    empty!(_INVARIANT_GRAMS)
+    empty!(_INVARIANT_PAIRED)
+    empty!(_BIANCHI_RULES)
+    # named objects and Cadabra declarations
+    _reset_registry!()
+    _reset_cadabra!()
     load_defaults!()
 end
 
@@ -333,6 +366,20 @@ function add_global_property!(key::String, value)
     global_values[key]=value
 end
 
+"""
+    Alakazam.build_sysimage(; scripts=String[], dir, bindir)
+
+Build a system image of Alakazam (and of `scripts`, run while building) and an `alakazam` command
+that runs scripts with it. Needs PackageCompiler loaded; 15-30 minutes, ~750 MB. `alakazam` falls
+back to plain loading once Alakazam or the environment changes.
+"""
+function build_sysimage(; kw...)
+    ext = Base.get_extension(@__MODULE__, :AlakazamPackageCompiler)
+    ext === nothing && error("build_sysimage needs PackageCompiler: `] add PackageCompiler`, then `using PackageCompiler`, " *
+                             "and call it again")
+    return ext.build_sysimage(; kw...)
+end
+
 
 @setup_workload begin
     @compile_workload begin
@@ -362,6 +409,9 @@ function show_banner()
 
 end
 function __init__()
+    _reset_registry!()      #nothing the precompile workload made is kept as a named object
+    _reset_cadabra!()       #nor as a Cadabra declaration
+    empty!(TRACELESS)       #nor anything declared traceless
     load_defaults!()#make sure identities are registers into workspace
     if isinteractive()
         show_banner()

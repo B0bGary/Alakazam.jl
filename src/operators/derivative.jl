@@ -10,13 +10,13 @@ mutable struct Derivative <: CovDerivSuperType
     data::OperatorData
     coord::Vector{Coordinate}
     Derivative(name::String, operand::Tensorial, coord::Coordinate, args...) =
-        new(OperatorData(name, operand, args...), Coordinate[coord])
+        _register!(new(OperatorData(name, operand, args...), Coordinate[coord]))
     Derivative(name::String, operand::Tensorial, coord::Vector{Coordinate}, args...) =
-        new(OperatorData(name, operand, args...), (coord))
+        _register!(new(OperatorData(name, operand, args...), (coord)))
     Derivative(name::String, coord::Vector{Coordinate}, args...) =
-        new(OperatorData(name, zero(), args...), (coord))
+        _register!(new(OperatorData(name, zero(), args...), (coord)))
     Derivative(name::String, coord::Coordinate, args...) =
-        new(OperatorData(name, zero(), args...), Coordinate[coord])
+        _register!(new(OperatorData(name, zero(), args...), Coordinate[coord]))
     Derivative(d::OperatorData, coord::Vector{Coordinate}) = new(d, coord)
 end
 
@@ -28,16 +28,16 @@ mutable struct PartialDerivative <: PartialSuperType
     coord::Vector{Coordinate}   # with respect to; shared between copies, never mutated in place
 
     PartialDerivative(name::String, operand::Tensorial, coord::Coordinate, args...) =
-        new(OperatorData(name, TensorExpression(operand), args...), Coordinate[coord])
+        _register!(new(OperatorData(name, TensorExpression(operand), args...), Coordinate[coord]))
 
     PartialDerivative(name::String, operand::Tensorial, coord::Vector{Coordinate}, args...) =
-        new(OperatorData(name, operand, args...), coord)
+        _register!(new(OperatorData(name, operand, args...), coord))
 
     PartialDerivative(name::String, coord::Coordinate, args...) =
-        new(OperatorData(name, zero(), args...), Coordinate[coord])
+        _register!(new(OperatorData(name, zero(), args...), Coordinate[coord]))
 
     PartialDerivative(name::String, coord::Vector{Coordinate}, args...) =
-        new(OperatorData(name, zero(), args...), coord)
+        _register!(new(OperatorData(name, zero(), args...), coord))
 
     PartialDerivative(d::OperatorData, coord::Vector{Coordinate}) = new(d, coord)
 end
@@ -45,4 +45,7 @@ end
 #shorthand
 const PD = PartialDerivative
 const Partial = PartialDerivative
+
+# derivatives are distinguished by their coordinates as well as their name
+_extra_identity(D::DerivativeSuperType) = coord(D)
 
